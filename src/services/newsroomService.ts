@@ -42,6 +42,8 @@ import {
   parseYouTubeUrl,
   sanitizeArticleHtml,
   setDynamicCategories,
+  truncateUtf8,
+  utf8ByteLength,
 } from '../utils/formatting';
 
 export const BOOTSTRAP_ADMIN_EMAILS = ['wowhapjs@gmail.com', 'wowhapjs2@gmail.com'];
@@ -226,7 +228,7 @@ async function syncPublicAuthorProfile(
   displayName: string,
   photoUrl?: string | null
 ): Promise<void> {
-  const clean = displayName.trim().slice(0, 80) || 'User';
+  const clean = truncateUtf8(displayName.trim(), 240) || 'User';
   const cleanPhoto = photoUrl ? photoUrl.slice(0, 60000) : null;
   try {
     await setDoc(doc(db, 'author_profiles', userId), {
@@ -273,6 +275,8 @@ export async function fetchPublicAuthorNames(): Promise<Record<string, string>> 
 // Authentication & User Profile Sync
 // ---------------------------------------------------------------------------
 
+const inFlightUserProfiles = new Map<string, Promise<UserProfile>>();
+
 export async function signInWithGoogleAndSync(): Promise<UserProfile> {
   const result = await signInWithPopup(auth, googleProvider);
   const fbUser = result.user;
@@ -287,7 +291,7 @@ export async function signInWithGoogleAndSync(): Promise<UserProfile> {
   );
 }
 
-export async function ensureUserProfile(
+async function ensureUserProfileInternal(
   uid: string,
   email: string,
   displayName: string,
@@ -329,7 +333,7 @@ export async function ensureUserProfile(
     assignedRole = 'admin';
   } else {
     try {
-      const inviteSnap = await getDoc(doc(db, 'user_invites', normalizedEmail));
+      const inviteSnap = await getDocFromServer(doc(db, 'user_invites', normalizedEmail));
       if (inviteSnap.exists()) {
         const inviteData = inviteSnap.data() as Partial<UserInvite>;
         if (inviteData.role === 'reporter' || inviteData.role === 'admin') {
@@ -341,26 +345,80 @@ export async function ensureUserProfile(
     }
   }
 
+  const initialName = truncateUtf8(displayName.trim(), 240) || 'Reader';
+  const safePhoto = photoUrl ? photoUrl.slice(0, 60000) : null;
+
   try {
-    const initialName = displayName.slice(0, 80) || 'Reader';
-    const safePhoto = photoUrl ? photoUrl.slice(0, 60000) : null;
-    await setDoc(userRef, {
-      id: uid,
-      auth_subject: uid,
-      email: normalizedEmail,
-      display_name: initialName,
-      role: assignedRole,
-      is_active: true,
-      photo_url: safePhoto,
-      created_at: serverTimestamp(),
-      updated_at: serverTimestamp(),
+    await runTransaction(db, async (tx) => {
+      const txSnap = await tx.get(userRef);
+      if (txSnap.exists()) {
+        return;
+      }
+      tx.set(userRef, {
+        id: uid,
+        auth_subject: uid,
+        email: normalizedEmail,
+        display_name: initialName,
+        role: assignedRole,
+        is_active: true,
+        photo_url: safePhoto,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
     });
-    await syncPublicAuthorProfile(uid, initialName, safePhoto);
+
     const createdSnap = await getDocFromServer(userRef);
-    return mapUserDoc(createdSnap.id, createdSnap.data() as Record<string, unknown>);
+    const createdProfile = mapUserDoc(createdSnap.id, createdSnap.data() as Record<string, unknown>);
+    if (!createdProfile.is_active) {
+      await signOut(auth);
+      throw new Error('This account has been deactivated. Contact an administrator.');
+    }
+    void syncPublicAuthorProfile(
+      createdProfile.id,
+      createdProfile.display_name,
+      createdProfile.photo_url
+    );
+    return createdProfile;
   } catch (err) {
+    // If another concurrent listener created the doc just before us, read it cleanly
+    try {
+      const fallbackSnap = await getDocFromServer(userRef);
+      if (fallbackSnap.exists()) {
+        const existing = mapUserDoc(
+          fallbackSnap.id,
+          fallbackSnap.data() as Record<string, unknown>
+        );
+        if (!existing.is_active) {
+          await signOut(auth);
+          throw new Error('This account has been deactivated. Contact an administrator.');
+        }
+        void syncPublicAuthorProfile(existing.id, existing.display_name, existing.photo_url);
+        return existing;
+      }
+    } catch (innerErr) {
+      if (innerErr instanceof Error && innerErr.message.includes('deactivated')) {
+        throw innerErr;
+      }
+    }
     handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
   }
+}
+
+export function ensureUserProfile(
+  uid: string,
+  email: string,
+  displayName: string,
+  photoUrl?: string | null
+): Promise<UserProfile> {
+  const existingPromise = inFlightUserProfiles.get(uid);
+  if (existingPromise) {
+    return existingPromise;
+  }
+  const promise = ensureUserProfileInternal(uid, email, displayName, photoUrl).finally(() => {
+    inFlightUserProfiles.delete(uid);
+  });
+  inFlightUserProfiles.set(uid, promise);
+  return promise;
 }
 
 export async function refreshUserProfile(uid: string): Promise<UserProfile | null> {
@@ -374,7 +432,7 @@ export async function refreshUserProfile(uid: string): Promise<UserProfile | nul
 }
 
 export async function updateOwnDisplayName(userId: string, newDisplayName: string): Promise<UserProfile> {
-  const cleanName = newDisplayName.trim().slice(0, 80);
+  const cleanName = truncateUtf8(newDisplayName.trim(), 240);
   if (cleanName.length < 1) {
     throw new Error('Display name cannot be empty.');
   }
@@ -507,67 +565,77 @@ export async function signOutAccount(): Promise<void> {
 // Initial Seed (Admin-only, idempotent)
 // ---------------------------------------------------------------------------
 
+let inFlightSeedPromise: Promise<boolean> | null = null;
+
 export async function seedInitialNewsroomIfEmpty(adminUser: UserProfile): Promise<boolean> {
   if (adminUser.role !== 'admin') return false;
+  if (inFlightSeedPromise) return inFlightSeedPromise;
 
-  const catQuery = query(collection(db, 'categories'), limit(1));
-  const catSnap = await getDocs(catQuery);
+  inFlightSeedPromise = (async () => {
+    const catQuery = query(collection(db, 'categories'), limit(1));
+    const catSnap = await getDocs(catQuery);
 
-  const pubQuery = query(collection(db, 'articles'), where('status', '==', 'published'), limit(1));
-  const pubSnap = await getDocs(pubQuery);
+    const pubQuery = query(collection(db, 'articles'), where('status', '==', 'published'), limit(1));
+    const pubSnap = await getDocs(pubQuery);
 
-  if (!catSnap.empty && !pubSnap.empty) {
-    return false;
-  }
-
-  const batch = writeBatch(db);
-  if (catSnap.empty) {
-    for (const cat of INITIAL_CATEGORIES) {
-      const ref = doc(db, 'categories', cat.id);
-      batch.set(ref, {
-        id: cat.id,
-        name: cat.name,
-        slug: cat.slug,
-        sort_order: cat.sort_order,
-        updated_at: serverTimestamp(),
-      });
+    if (!catSnap.empty && !pubSnap.empty) {
+      return false;
     }
-  }
 
-  if (pubSnap.empty && isBootstrapAdminEmail(adminUser.email)) {
-    for (const sample of SAMPLE_ARTICLES) {
-      const ref = doc(db, 'articles', sample.id);
-      batch.set(ref, {
-        id: sample.id,
-        author_id: adminUser.id,
-        category_id: sample.category_id,
-        slug: sample.slug,
-        headline: sample.headline,
-        subtitle: sample.subtitle ?? null,
-        body: sanitizeArticleHtml(sample.body),
-        author_name_snapshot: sample.author_name_snapshot,
-        status: sample.status,
-        priority: sample.priority,
-        headline_promoted_at: sample.priority === 'headline' ? serverTimestamp() : null,
-        content_version: sample.content_version,
-        row_version: sample.row_version,
-        last_reviewed_version: sample.last_reviewed_version ?? 0,
-        revision_note: sample.revision_note ?? null,
-        featured_image_url: sample.featured_image_url ?? null,
-        featured_image_caption: sample.featured_image_caption ?? null,
-        featured_image_credit: sample.featured_image_credit ?? null,
-        featured_image_alt: sample.featured_image_alt ?? null,
-        keywords: sample.keywords,
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-        submitted_at: sample.submitted_at ? serverTimestamp() : null,
-        published_at: sample.status === 'published' ? serverTimestamp() : null,
-      });
+    const batch = writeBatch(db);
+    if (catSnap.empty) {
+      for (const cat of INITIAL_CATEGORIES) {
+        const ref = doc(db, 'categories', cat.id);
+        batch.set(ref, {
+          id: cat.id,
+          name: cat.name,
+          slug: cat.slug,
+          sort_order: cat.sort_order,
+          updated_at: serverTimestamp(),
+        });
+      }
     }
-  }
 
-  await batch.commit();
-  return true;
+    if (pubSnap.empty && isBootstrapAdminEmail(adminUser.email)) {
+      const actorUid = auth.currentUser?.uid || adminUser.id;
+      for (const sample of SAMPLE_ARTICLES) {
+        const ref = doc(db, 'articles', sample.id);
+        batch.set(ref, {
+          id: sample.id,
+          author_id: actorUid,
+          category_id: sample.category_id,
+          slug: sample.slug,
+          headline: sample.headline,
+          subtitle: sample.subtitle ?? null,
+          body: sanitizeArticleHtml(sample.body),
+          author_name_snapshot: sample.author_name_snapshot,
+          status: sample.status,
+          priority: sample.priority,
+          headline_promoted_at: sample.priority === 'headline' ? serverTimestamp() : null,
+          content_version: sample.content_version,
+          row_version: sample.row_version,
+          last_reviewed_version: sample.last_reviewed_version ?? 0,
+          revision_note: sample.revision_note ?? null,
+          featured_image_url: sample.featured_image_url ?? null,
+          featured_image_caption: sample.featured_image_caption ?? null,
+          featured_image_credit: sample.featured_image_credit ?? null,
+          featured_image_alt: sample.featured_image_alt ?? null,
+          keywords: sample.keywords,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+          submitted_at: sample.submitted_at ? serverTimestamp() : null,
+          published_at: sample.status === 'published' ? serverTimestamp() : null,
+        });
+      }
+    }
+
+    await batch.commit();
+    return true;
+  })().finally(() => {
+    inFlightSeedPromise = null;
+  });
+
+  return inFlightSeedPromise;
 }
 
 // ---------------------------------------------------------------------------
@@ -728,10 +796,11 @@ export async function createArticleComment(params: {
   body: string;
   parentCommentId?: string | null;
 }): Promise<ArticleComment> {
-  const cleanBody = params.body.trim().slice(0, 1000);
+  const cleanBody = truncateUtf8(params.body.trim(), 2800);
   if (!cleanBody) {
     throw new Error('Comment text cannot be empty.');
   }
+  const actorUid = auth.currentUser?.uid || params.user.id;
   const commentId = makeId('cmt');
   const ref = doc(db, 'comments', commentId);
   try {
@@ -739,8 +808,8 @@ export async function createArticleComment(params: {
       id: commentId,
       article_id: params.articleId,
       parent_comment_id: params.parentCommentId || null,
-      author_id: params.user.id,
-      author_name_snapshot: params.user.display_name.slice(0, 80) || 'Reader',
+      author_id: actorUid,
+      author_name_snapshot: truncateUtf8(params.user.display_name.trim(), 240) || 'Reader',
       author_role_snapshot: params.user.role,
       author_photo_url: params.user.photo_url ? params.user.photo_url.slice(0, 60000) : null,
       body: cleanBody,
@@ -831,42 +900,76 @@ function getSafeRowAndContentVersions(rawData: Record<string, unknown>): {
 }
 
 export async function saveReporterDraft(input: SaveArticleInput): Promise<Article> {
+  const actorUid = auth.currentUser?.uid || input.author.id;
   const storedBody = dehydrateMediaUrlsForStorage(input.body, input.knownMediaAssets);
-  if (storedBody.length > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
+  if (utf8ByteLength(storedBody) > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
     throw new Error(
-      `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} characters). Attach large photos through the Media Drawer instead of pasting raw text formatting.`
+      `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} bytes). Attach large photos through the Media Drawer instead of pasting raw text formatting.`
     );
   }
-  if (input.featured_image_url && input.featured_image_url.length > 400000) {
+  if (input.featured_image_url && utf8ByteLength(input.featured_image_url) > 400000) {
     throw new Error('Cover image exceeds maximum size limit (400KB). Please choose a smaller photo.');
   }
 
-  const safeHeadline = input.headline.trim().slice(0, 200);
-  const safeSubtitle = input.subtitle.trim() ? input.subtitle.trim().slice(0, 400) : null;
+  const safeHeadline = truncateUtf8(input.headline.trim(), 580);
+  const safeSubtitle = input.subtitle.trim() ? truncateUtf8(input.subtitle.trim(), 1100) : null;
   const safeCaption = input.featured_image_caption.trim()
-    ? input.featured_image_caption.trim().slice(0, 240)
+    ? truncateUtf8(input.featured_image_caption.trim(), 680)
     : null;
   const safeCredit = input.featured_image_credit.trim()
-    ? input.featured_image_credit.trim().slice(0, 120)
+    ? truncateUtf8(input.featured_image_credit.trim(), 340)
     : null;
   const safeAlt = input.featured_image_alt.trim()
-    ? input.featured_image_alt.trim().slice(0, 240)
+    ? truncateUtf8(input.featured_image_alt.trim(), 680)
     : null;
-  const safeAuthorSnap = input.author.display_name.trim().slice(0, 80) || 'Staff Reporter';
+  const safeAuthorSnap = truncateUtf8(input.author.display_name.trim(), 220) || 'Staff Reporter';
 
   const uniqueKeywords = Array.from(
-    new Set(input.keywords.map(normalizeKeyword).filter(Boolean))
+    new Set(
+      input.keywords
+        .map((kw) => truncateUtf8(normalizeKeyword(kw), 100))
+        .filter(Boolean)
+    )
   ).slice(0, 20);
 
-  if (!input.articleId) {
-    const newId = input.draftArticleId || makeId('art');
+  // Resolve target doc ID: if articleId is not yet recorded locally, verify whether draftArticleId
+  // already exists in Firestore (e.g. from a prior partial save or restored local draft).
+  let resolvedExistingId: string | null = input.articleId;
+  let newId = input.draftArticleId || makeId('art');
+
+  if (!resolvedExistingId) {
+    try {
+      const probeSnap = await getDocFromServer(doc(db, 'articles', newId));
+      if (probeSnap.exists()) {
+        const probeData = probeSnap.data() as Record<string, unknown>;
+        const probeArticle = mapArticleDoc(probeSnap.id, probeData);
+        const canUpdateExisting =
+          !probeArticle.is_deleted &&
+          (probeArticle.author_id === actorUid || input.author.role === 'admin') &&
+          (input.author.role === 'admin' ||
+            probeArticle.status === 'draft' ||
+            probeArticle.status === 'revision_required' ||
+            probeArticle.status === 'unpublished');
+        if (canUpdateExisting) {
+          resolvedExistingId = probeSnap.id;
+        } else {
+          newId = makeId('art');
+        }
+      }
+    } catch {
+      // If probe fails (e.g. permission denied reading another author's doc), allocate a fresh ID
+      newId = makeId('art');
+    }
+  }
+
+  if (!resolvedExistingId) {
     const slug = createSlug(safeHeadline || 'draft-story', newId.slice(-6));
     const articleRef = doc(db, 'articles', newId);
 
     try {
       await setDoc(articleRef, {
         id: newId,
-        author_id: input.author.id,
+        author_id: actorUid,
         category_id: input.category_id,
         slug,
         headline: safeHeadline,
@@ -893,7 +996,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
 
       const created = await getDocFromServer(articleRef);
       await writeAuditEvent({
-        actor_id: input.author.id,
+        actor_id: actorUid,
         article_id: newId,
         action: 'create_draft',
         target_type: 'article',
@@ -909,7 +1012,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
     }
   }
 
-  const articleRef = doc(db, 'articles', input.articleId);
+  const articleRef = doc(db, 'articles', resolvedExistingId);
   let wasPublished = false;
   try {
     await runTransaction(db, async (tx) => {
@@ -917,7 +1020,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
       if (!snap.exists()) throw new Error('Article not found.');
       const rawData = snap.data() as Record<string, unknown>;
       const existing = mapArticleDoc(snap.id, rawData);
-      const isOwner = existing.author_id === input.author.id;
+      const isOwner = existing.author_id === actorUid;
       const isAdminEditor = input.author.role === 'admin';
 
       if (!isOwner && !isAdminEditor) {
@@ -936,6 +1039,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
       }
       const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
       if (
+        input.articleId &&
         input.expectedRowVersion &&
         hasValidRowVer &&
         rawData.row_version !== input.expectedRowVersion
@@ -967,14 +1071,14 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
     });
 
     if (wasPublished) {
-      await setArticleMediaPublishState(input.articleId, true);
+      await setArticleMediaPublishState(resolvedExistingId, true);
     }
 
     const refreshed = await getDocFromServer(articleRef);
     return mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
-    handleFirestoreError(err, OperationType.UPDATE, `articles/${input.articleId}`);
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${resolvedExistingId}`);
   }
 }
 
@@ -982,51 +1086,130 @@ export async function submitReporterArticle(
   input: SaveArticleInput,
   requestKey: string
 ): Promise<Article> {
+  const actorUid = auth.currentUser?.uid || input.author.id;
   const storedBody = dehydrateMediaUrlsForStorage(input.body, input.knownMediaAssets);
-  const safeHeadline = input.headline.trim().slice(0, 200);
+  const safeHeadline = truncateUtf8(input.headline.trim(), 580);
   if (safeHeadline.length < 3) {
     throw new Error('Headline must be at least 3 characters.');
   }
-  if (storedBody.length < 10) {
+  if (utf8ByteLength(storedBody) < 10) {
     throw new Error('Article body is too short.');
   }
-  if (storedBody.length > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
+  if (utf8ByteLength(storedBody) > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
     throw new Error(
-      `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} characters). Attach large photos through the Media Drawer instead of pasting raw text formatting.`
+      `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} bytes). Attach large photos through the Media Drawer instead of pasting raw text formatting.`
     );
   }
-  if (input.featured_image_url && input.featured_image_url.length > 400000) {
+  if (input.featured_image_url && utf8ByteLength(input.featured_image_url) > 400000) {
     throw new Error('Cover image exceeds maximum size limit (400KB). Please choose a smaller photo.');
   }
 
-  const safeSubtitle = input.subtitle.trim() ? input.subtitle.trim().slice(0, 400) : null;
+  const safeSubtitle = input.subtitle.trim() ? truncateUtf8(input.subtitle.trim(), 1100) : null;
   const safeCaption = input.featured_image_caption.trim()
-    ? input.featured_image_caption.trim().slice(0, 240)
+    ? truncateUtf8(input.featured_image_caption.trim(), 680)
     : null;
   const safeCredit = input.featured_image_credit.trim()
-    ? input.featured_image_credit.trim().slice(0, 120)
+    ? truncateUtf8(input.featured_image_credit.trim(), 340)
     : null;
   const safeAlt = input.featured_image_alt.trim()
-    ? input.featured_image_alt.trim().slice(0, 240)
+    ? truncateUtf8(input.featured_image_alt.trim(), 680)
     : null;
-
-  const current = input.articleId
-    ? await fetchArticleForCms(input.articleId)
-    : await saveReporterDraft(input);
-
-  if (!current) throw new Error('Article not found.');
-  const articleRef = doc(db, 'articles', current.id);
+  const safeAuthorSnap = truncateUtf8(input.author.display_name.trim(), 220) || 'Staff Reporter';
   const uniqueKeywords = Array.from(
-    new Set(input.keywords.map(normalizeKeyword).filter(Boolean))
+    new Set(
+      input.keywords
+        .map((kw) => truncateUtf8(normalizeKeyword(kw), 100))
+        .filter(Boolean)
+    )
   ).slice(0, 20);
 
+  let targetExistingId: string | null = input.articleId;
+  let newId = input.draftArticleId || makeId('art');
+
+  if (!targetExistingId) {
+    try {
+      const probeSnap = await getDocFromServer(doc(db, 'articles', newId));
+      if (probeSnap.exists()) {
+        const probeArticle = mapArticleDoc(probeSnap.id, probeSnap.data() as Record<string, unknown>);
+        if (
+          !probeArticle.is_deleted &&
+          (probeArticle.author_id === actorUid || input.author.role === 'admin') &&
+          (probeArticle.status === 'draft' ||
+            probeArticle.status === 'revision_required' ||
+            probeArticle.status === 'unpublished')
+        ) {
+          targetExistingId = probeSnap.id;
+        } else {
+          newId = makeId('art');
+        }
+      }
+    } catch {
+      newId = makeId('art');
+    }
+  }
+
+  // Atomic direct creation in pending_review when this article has never been saved to Firestore
+  if (!targetExistingId) {
+    const slug = createSlug(safeHeadline, newId.slice(-6));
+    const articleRef = doc(db, 'articles', newId);
+    try {
+      await setDoc(articleRef, {
+        id: newId,
+        author_id: actorUid,
+        category_id: input.category_id,
+        slug,
+        headline: safeHeadline,
+        subtitle: safeSubtitle,
+        body: storedBody,
+        author_name_snapshot: safeAuthorSnap,
+        status: 'pending_review',
+        priority: 'normal',
+        headline_promoted_at: null,
+        content_version: 1,
+        row_version: 1,
+        last_reviewed_version: 0,
+        revision_note: null,
+        featured_image_url: input.featured_image_url || null,
+        featured_image_caption: safeCaption,
+        featured_image_credit: safeCredit,
+        featured_image_alt: safeAlt,
+        keywords: uniqueKeywords,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+        submitted_at: serverTimestamp(),
+        published_at: null,
+      });
+
+      const createdSnap = await getDocFromServer(articleRef);
+      const created = mapArticleDoc(createdSnap.id, createdSnap.data() as Record<string, unknown>);
+      await writeAuditEvent({
+        actor_id: actorUid,
+        article_id: created.id,
+        action: 'submit_for_review',
+        target_type: 'article',
+        target_id: created.id,
+        request_key: requestKey,
+        old_status: 'new',
+        new_status: 'pending_review',
+        content_version: created.content_version,
+        result: 'success',
+      });
+      return created;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `articles/${newId}`);
+    }
+  }
+
+  const articleRef = doc(db, 'articles', targetExistingId);
+  let oldStatus: ArticleStatus = 'draft';
   try {
     await runTransaction(db, async (tx) => {
       const snap = await tx.get(articleRef);
       if (!snap.exists()) throw new Error('Article not found.');
       const rawData = snap.data() as Record<string, unknown>;
       const existing = mapArticleDoc(snap.id, rawData);
-      if (existing.author_id !== input.author.id && input.author.role !== 'admin') {
+      oldStatus = existing.status;
+      if (existing.author_id !== actorUid && input.author.role !== 'admin') {
         throw new Error('Access denied.');
       }
       if (existing.is_deleted) {
@@ -1077,13 +1260,13 @@ export async function submitReporterArticle(
     const refreshed = await getDocFromServer(articleRef);
     const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
     await writeAuditEvent({
-      actor_id: input.author.id,
+      actor_id: actorUid,
       article_id: updated.id,
       action: 'submit_for_review',
       target_type: 'article',
       target_id: updated.id,
       request_key: requestKey,
-      old_status: current.status,
+      old_status: oldStatus,
       new_status: 'pending_review',
       content_version: updated.content_version,
       result: 'success',
@@ -1091,7 +1274,7 @@ export async function submitReporterArticle(
     return updated;
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
-    handleFirestoreError(err, OperationType.UPDATE, `articles/${current.id}`);
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${targetExistingId}`);
   }
 }
 
@@ -1149,23 +1332,24 @@ export async function saveMediaAssetRecord(params: {
   credit: string;
   altText: string;
 }): Promise<MediaAsset> {
+  const actorUid = auth.currentUser?.uid || params.uploaderId;
   const mediaId = makeId('med');
   const ref = doc(db, 'media_assets', mediaId);
   try {
     await setDoc(ref, {
       id: mediaId,
       article_id: params.articleId,
-      uploaded_by: params.uploaderId,
-      object_key: `articles/${params.articleId}/${mediaId}`,
+      uploaded_by: actorUid,
+      object_key: `articles/${params.articleId}/${mediaId}`.slice(0, 256),
       kind: 'photo',
       purpose: 'body',
       mime_type: params.mimeType,
       byte_size: params.byteSize,
       width: params.width,
       height: params.height,
-      caption: params.caption.trim() ? params.caption.trim().slice(0, 240) : null,
-      credit: params.credit.trim() ? params.credit.trim().slice(0, 120) : null,
-      alt_text: params.altText.trim() ? params.altText.trim().slice(0, 240) : null,
+      caption: params.caption.trim() ? truncateUtf8(params.caption.trim(), 680) : null,
+      credit: params.credit.trim() ? truncateUtf8(params.credit.trim(), 340) : null,
+      alt_text: params.altText.trim() ? truncateUtf8(params.altText.trim(), 680) : null,
       youtube_id: null,
       youtube_url: null,
       thumbnail_url: null,
@@ -1191,14 +1375,15 @@ export async function saveYouTubeMediaAssetRecord(params: {
   if (!parsed) {
     throw new Error('Only valid YouTube links (youtube.com or youtu.be) are allowed.');
   }
+  const actorUid = auth.currentUser?.uid || params.uploaderId;
   const mediaId = makeId('vid');
   const ref = doc(db, 'media_assets', mediaId);
   try {
     await setDoc(ref, {
       id: mediaId,
       article_id: params.articleId,
-      uploaded_by: params.uploaderId,
-      object_key: `articles/${params.articleId}/${mediaId}`,
+      uploaded_by: actorUid,
+      object_key: `articles/${params.articleId}/${mediaId}`.slice(0, 256),
       kind: 'video',
       purpose: 'body',
       mime_type: 'video/youtube',
@@ -1516,7 +1701,7 @@ export async function adminRequestRevision(
         status: 'revision_required',
         priority: 'normal',
         headline_promoted_at: null,
-        revision_note: cleanReason.slice(0, 1000),
+        revision_note: truncateUtf8(cleanReason, 2800),
         last_reviewed_version: rawContentVer,
         row_version: Math.max(1, rawRowVer + 1),
         updated_at: serverTimestamp(),
@@ -1528,7 +1713,7 @@ export async function adminRequestRevision(
         admin_id: adminUser.id,
         content_version: rawContentVer,
         event: 'revision_requested',
-        note: cleanReason.slice(0, 1000),
+        note: truncateUtf8(cleanReason, 2800),
         decided_priority: 'normal',
         created_at: serverTimestamp(),
       });
@@ -1886,14 +2071,14 @@ export async function adminCreateUserInvite(
     const existing = await getDoc(ref);
     if (existing.exists()) {
       await updateDoc(ref, {
-        display_name: displayName.trim().slice(0, 80),
+        display_name: truncateUtf8(displayName.trim(), 220),
         role,
         updated_at: serverTimestamp(),
       });
     } else {
       await setDoc(ref, {
         email: normalized,
-        display_name: displayName.trim().slice(0, 80),
+        display_name: truncateUtf8(displayName.trim(), 220),
         role,
         created_by: adminUser.id,
         created_at: serverTimestamp(),
@@ -1981,7 +2166,7 @@ export async function adminCreateCategory(
   existingCategories: Category[],
   adminUser: UserProfile
 ): Promise<Category[]> {
-  const cleanName = name.trim().replace(/\s+/g, ' ').slice(0, 40);
+  const cleanName = truncateUtf8(name.trim().replace(/\s+/g, ' '), 110);
   if (cleanName.length < 2) {
     throw new Error('Category name must be at least 2 characters.');
   }
@@ -2141,7 +2326,7 @@ export async function recordPublicPageView(
       date_key: todayKey,
       page_type: pageType,
       article_id: articleId ? articleId.slice(0, 128) : null,
-      article_title: articleTitle ? articleTitle.slice(0, 200) : null,
+      article_title: articleTitle ? truncateUtf8(articleTitle, 580) : null,
       visitor_key: visitorKey,
       visitor_kind: visitorKind,
       device_type: detectDeviceType(),

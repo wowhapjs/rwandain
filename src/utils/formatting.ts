@@ -4,6 +4,26 @@ import { ArticlePriority, ArticleStatus, Category, CategorySlug, MediaAsset } fr
 
 export const KIGALI_TZ = 'Africa/Kigali';
 
+const utf8Encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const utf8Decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { fatal: false }) : null;
+
+export function utf8ByteLength(value: string): number {
+  if (!value) return 0;
+  if (utf8Encoder) return utf8Encoder.encode(value).length;
+  return unescape(encodeURIComponent(value)).length;
+}
+
+export function truncateUtf8(value: string, maxBytes: number): string {
+  if (!value || maxBytes <= 0) return '';
+  if (!utf8Encoder || !utf8Decoder) {
+    return value.slice(0, maxBytes);
+  }
+  const encoded = utf8Encoder.encode(value);
+  if (encoded.length <= maxBytes) return value;
+  const sliced = encoded.slice(0, maxBytes);
+  return utf8Decoder.decode(sliced).replace(/\uFFFD+$/g, '');
+}
+
 export function formatKigaliDate(iso?: string | null, includeTime = false): string {
   if (!iso) return '—';
   const date = new Date(iso);
@@ -483,7 +503,10 @@ export function formatUserFacingError(err: unknown, fallback: string): string {
       const parsed = JSON.parse(raw) as { error?: string; operationType?: string; path?: string };
       if (parsed && typeof parsed.error === 'string') {
         if (parsed.error.toLowerCase().includes('permission')) {
-          return 'Missing or insufficient permissions for this action. Refresh the page and verify your account role.';
+          const scope = parsed.path
+            ? ` (${parsed.operationType || 'write'} on ${parsed.path})`
+            : '';
+          return `Missing or insufficient permissions for this action${scope}. Refresh the page and verify your account role.`;
         }
         return parsed.error;
       }
@@ -507,12 +530,15 @@ export function createSlug(headline: string, idSuffix?: string): string {
     .trim()
     .replace(/\s+/g, '-')
     .replace(/-+/g, '-')
-    .slice(0, 90);
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 90)
+    .replace(/^-+|-+$/g, '');
   const cleanBase = base.length >= 3 ? base : 'rwanda-in-story';
-  const suffix = (idSuffix || Math.random().toString(36).slice(2, 7))
+  const rawSuffix = (idSuffix || Math.random().toString(36).slice(2, 7))
     .toLowerCase()
     .replace(/[^a-z0-9]/g, '')
     .slice(0, 8);
+  const suffix = rawSuffix || 'story1';
   return `${cleanBase}-${suffix}`.slice(0, 150);
 }
 

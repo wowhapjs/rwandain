@@ -427,6 +427,7 @@ export default function App() {
       }
 
       try {
+        setAuthError(null);
         const profile = await ensureUserProfile(
           fbUser.uid,
           fbUser.email,
@@ -491,7 +492,7 @@ export default function App() {
           await refreshCmsData(profile);
         }
       } catch (err) {
-        setAuthError(err instanceof Error ? err.message : 'Authentication check failed.');
+        setAuthError(formatUserFacingError(err, 'Authentication check failed.'));
         setCurrentUser(null);
       } finally {
         setAuthReady(true);
@@ -723,6 +724,7 @@ export default function App() {
     try {
       const profile = await signInWithGoogleAndSync();
       setCurrentUser(profile);
+      setAuthError(null);
       if (profile.role === 'admin') {
         await seedInitialNewsroomIfEmpty(profile);
         await refreshPublicData();
@@ -739,7 +741,7 @@ export default function App() {
       }
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : 'Google Sign-In failed or was canceled.'
+        formatUserFacingError(err, 'Google Sign-In failed or was canceled.')
       );
     } finally {
       setAuthLoading(false);
@@ -934,14 +936,22 @@ export default function App() {
     setActivePage('P09');
   };
 
+  const resolveDraftCategorySlug = useCallback(
+    (candidate: CategorySlug): CategorySlug => {
+      if (categories.some((c) => c.slug === candidate)) return candidate;
+      return categories[0]?.slug || candidate || 'common';
+    },
+    [categories]
+  );
+
   const prepareBodyAndAssetsForSave = async (
     key: string,
     d: EditorDraftState
-  ): Promise<{ cleanBody: string; allAssets: MediaAsset[] }> => {
-    if (!currentUser) {
-      return { cleanBody: d.body, allAssets: d.mediaAssets };
-    }
+  ): Promise<{ cleanBody: string; allAssets: MediaAsset[]; targetArticleId: string }> => {
     const targetArticleId = d.articleId || d.draftArticleId || makeId('art');
+    if (!currentUser) {
+      return { cleanBody: d.body, allAssets: d.mediaAssets, targetArticleId };
+    }
     const { dehydratedHtml, newAssets } = await extractInlineDataImagesFromHtml(
       d.body,
       d.mediaAssets,
@@ -960,15 +970,15 @@ export default function App() {
         })
     );
     const allAssets = newAssets.length > 0 ? [...d.mediaAssets, ...newAssets] : d.mediaAssets;
-    if (newAssets.length > 0) {
+    if (newAssets.length > 0 || d.draftArticleId !== targetArticleId) {
       updateDraft(key, (prev) => ({
         ...prev,
         draftArticleId: targetArticleId,
         body: dehydratedHtml,
-        mediaAssets: [...prev.mediaAssets, ...newAssets],
+        mediaAssets: allAssets,
       }));
     }
-    return { cleanBody: dehydratedHtml, allAssets };
+    return { cleanBody: dehydratedHtml, allAssets, targetArticleId };
   };
 
   const handleSaveDraft = async (key: string): Promise<Article | null> => {
@@ -983,12 +993,12 @@ export default function App() {
     }));
 
     try {
-      const { cleanBody, allAssets } = await prepareBodyAndAssetsForSave(key, d);
+      const { cleanBody, allAssets, targetArticleId } = await prepareBodyAndAssetsForSave(key, d);
       const saved = await saveReporterDraft({
         articleId: d.articleId,
-        draftArticleId: d.draftArticleId,
+        draftArticleId: targetArticleId,
         author: currentUser,
-        category_id: d.category_id,
+        category_id: resolveDraftCategorySlug(d.category_id),
         headline: d.headline,
         subtitle: d.subtitle,
         body: cleanBody,
@@ -1055,13 +1065,13 @@ export default function App() {
     }));
 
     try {
-      const { cleanBody, allAssets } = await prepareBodyAndAssetsForSave(key, d);
+      const { cleanBody, allAssets, targetArticleId } = await prepareBodyAndAssetsForSave(key, d);
       const submitted = await submitReporterArticle(
         {
           articleId: d.articleId,
-          draftArticleId: d.draftArticleId,
+          draftArticleId: targetArticleId,
           author: currentUser,
-          category_id: d.category_id,
+          category_id: resolveDraftCategorySlug(d.category_id),
           headline: d.headline,
           subtitle: d.subtitle,
           body: cleanBody,
@@ -1166,7 +1176,7 @@ export default function App() {
         ...prev,
         upload_state: 'failed',
         upload_progress: 0,
-        upload_error: err instanceof Error ? err.message : 'Image upload failed.',
+        upload_error: formatUserFacingError(err, 'Image upload failed.'),
       }));
       throw err;
     }
