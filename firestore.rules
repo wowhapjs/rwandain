@@ -1,0 +1,828 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Primitives & Role Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidInviteId(id) {
+      return id is string && id.size() >= 3 && id.size() <= 254 && id.matches('^[a-zA-Z0-9._%+\\-]+@[a-zA-Z0-9.\\-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && (
+          request.auth.token.email.lower() == 'wowhapjs@gmail.com'
+          || request.auth.token.email.lower() == 'wowhapjs2@gmail.com'
+        );
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isSignedIn() && userDocExists() && userDoc().is_active == true;
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (isActiveUser() && userDoc().role == 'admin');
+    }
+
+    function isActiveReporter() {
+      return isActiveUser() && userDoc().role == 'reporter';
+    }
+
+    // Both active reporters AND active/bootstrap admins can write/upload articles
+    function isStaffWriter() {
+      return isBootstrapAdmin() || (isActiveUser() && userDoc().role in ['reporter', 'admin']);
+    }
+
+    function isValidCategoryId(cat) {
+      return cat is string && cat.size() >= 2 && cat.size() <= 40 && cat.matches('^[a-z0-9][a-z0-9\\-]*$');
+    }
+
+    function isValidStatus(st) {
+      return st is string && st in ['draft', 'pending_review', 'revision_required', 'unpublished', 'published'];
+    }
+
+    function isValidPriority(pr) {
+      return pr is string && pr in ['normal', 'important', 'headline'];
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidUserCreate(data, userId) {
+      return data.keys().hasAll([
+          'id', 'auth_subject', 'email', 'display_name',
+          'role', 'is_active', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'id', 'auth_subject', 'email', 'display_name',
+          'role', 'is_active', 'photo_url', 'created_at', 'updated_at'
+        ])
+        && data.id == userId
+        && data.auth_subject == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && request.auth.token.email != null
+        && data.email.lower() == request.auth.token.email.lower()
+        && data.display_name is string && data.display_name.size() >= 1 && data.display_name.size() <= 80
+        && data.role in ['reader', 'reporter', 'admin']
+        && data.is_active == true
+        && (!('photo_url' in data) || data.photo_url == null || (data.photo_url is string && data.photo_url.size() <= 60000))
+        && data.created_at == request.time
+        && data.updated_at == request.time;
+    }
+
+    function isValidUserUpdate(data, old) {
+      return data.keys().hasAll([
+          'id', 'auth_subject', 'email', 'display_name',
+          'role', 'is_active', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'id', 'auth_subject', 'email', 'display_name',
+          'role', 'is_active', 'photo_url', 'created_at', 'updated_at'
+        ])
+        && data.id == old.id
+        && data.auth_subject == old.auth_subject
+        && data.email == old.email
+        && data.display_name is string && data.display_name.size() >= 1 && data.display_name.size() <= 80
+        && data.role in ['reader', 'reporter', 'admin']
+        && data.is_active is bool
+        && (!('photo_url' in data) || data.photo_url == null || (data.photo_url is string && data.photo_url.size() <= 60000))
+        && data.created_at == old.created_at
+        && data.updated_at == request.time;
+    }
+
+    function isValidUserInvite(data, inviteId) {
+      return data.keys().hasAll(['email', 'display_name', 'role', 'created_by', 'created_at', 'updated_at'])
+        && data.keys().hasOnly(['email', 'display_name', 'role', 'created_by', 'created_at', 'updated_at'])
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.email.lower() == inviteId.lower()
+        && data.display_name is string && data.display_name.size() >= 1 && data.display_name.size() <= 80
+        && data.role in ['reporter', 'admin']
+        && data.created_by is string && data.created_by.size() >= 1 && data.created_by.size() <= 128
+        && data.created_at is timestamp
+        && data.updated_at == request.time;
+    }
+
+    function isValidAuthorProfile(data, userId) {
+      return data.keys().hasAll(['id', 'display_name', 'updated_at'])
+        && data.keys().hasOnly(['id', 'display_name', 'photo_url', 'updated_at'])
+        && data.id == userId
+        && data.display_name is string && data.display_name.size() >= 1 && data.display_name.size() <= 80
+        && (!('photo_url' in data) || data.photo_url == null || (data.photo_url is string && data.photo_url.size() <= 60000))
+        && data.updated_at == request.time;
+    }
+
+    function isValidCategory(data, categoryId) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'sort_order', 'updated_at'])
+        && data.keys().hasOnly(['id', 'name', 'slug', 'sort_order', 'updated_at'])
+        && data.id == categoryId
+        && data.slug == categoryId
+        && isValidCategoryId(categoryId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 40
+        && data.sort_order is int && data.sort_order >= 1 && data.sort_order <= 100
+        && data.updated_at == request.time;
+    }
+
+    function isValidArticleShape(data, articleId) {
+      return data.keys().hasAll([
+          'id', 'author_id', 'category_id', 'slug', 'headline', 'body',
+          'author_name_snapshot', 'status', 'priority', 'content_version',
+          'row_version', 'keywords', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'id', 'author_id', 'category_id', 'slug', 'headline', 'subtitle', 'body',
+          'author_name_snapshot', 'status', 'priority', 'headline_promoted_at',
+          'content_version', 'row_version', 'last_reviewed_version', 'revision_note',
+          'featured_image_url', 'featured_image_caption', 'featured_image_credit',
+          'featured_image_alt', 'keywords', 'created_at', 'updated_at',
+          'submitted_at', 'published_at', 'is_deleted', 'deleted_at',
+          'deleted_by', 'trash_expires_at'
+        ])
+        && data.id == articleId
+        && isValidId(data.author_id)
+        && isValidCategoryId(data.category_id)
+        && data.slug is string && data.slug.size() >= 3 && data.slug.size() <= 160 && data.slug.matches('^[a-z0-9\\-]+$')
+        && data.headline is string && data.headline.size() <= 200
+        && (!('subtitle' in data) || data.subtitle == null || (data.subtitle is string && data.subtitle.size() <= 400))
+        && data.body is string && data.body.size() <= 250000
+        && data.author_name_snapshot is string && data.author_name_snapshot.size() >= 1 && data.author_name_snapshot.size() <= 80
+        && isValidStatus(data.status)
+        && isValidPriority(data.priority)
+        && (!('headline_promoted_at' in data) || data.headline_promoted_at == null || data.headline_promoted_at is timestamp)
+        && data.content_version is int && data.content_version >= 1
+        && data.row_version is int && data.row_version >= 1
+        && (!('last_reviewed_version' in data) || data.last_reviewed_version == null || (data.last_reviewed_version is int && data.last_reviewed_version >= 0))
+        && (!('revision_note' in data) || data.revision_note == null || (data.revision_note is string && data.revision_note.size() <= 1000))
+        && (!('featured_image_url' in data) || data.featured_image_url == null || (data.featured_image_url is string && data.featured_image_url.size() <= 400000))
+        && (!('featured_image_caption' in data) || data.featured_image_caption == null || (data.featured_image_caption is string && data.featured_image_caption.size() <= 240))
+        && (!('featured_image_credit' in data) || data.featured_image_credit == null || (data.featured_image_credit is string && data.featured_image_credit.size() <= 120))
+        && (!('featured_image_alt' in data) || data.featured_image_alt == null || (data.featured_image_alt is string && data.featured_image_alt.size() <= 240))
+        && data.keywords is list && data.keywords.size() <= 20
+        && (data.keywords.size() == 0 || (data.keywords[0] is string && data.keywords[0].size() <= 40))
+        && data.created_at is timestamp
+        && data.updated_at == request.time
+        && (!('submitted_at' in data) || data.submitted_at == null || data.submitted_at is timestamp)
+        && (!('published_at' in data) || data.published_at == null || data.published_at is timestamp)
+        && (!('is_deleted' in data) || data.is_deleted is bool)
+        && (!('deleted_at' in data) || data.deleted_at == null || data.deleted_at is timestamp)
+        && (!('deleted_by' in data) || data.deleted_by == null || isValidId(data.deleted_by))
+        && (!('trash_expires_at' in data) || data.trash_expires_at == null || data.trash_expires_at is timestamp);
+    }
+
+    function isValidAdminTrashUpdate(data, old, articleId) {
+      return data.keys().hasAll(['id', 'author_id', 'is_deleted', 'status', 'priority', 'row_version', 'updated_at'])
+        && data.id == articleId
+        && (!('id' in old) || data.id == old.id)
+        && (!('author_id' in old) || data.author_id == old.author_id)
+        && (!('is_deleted' in old) || old.is_deleted != true)
+        && data.is_deleted == true
+        && data.status == 'draft'
+        && data.priority == 'normal'
+        && (!('headline_promoted_at' in data) || data.headline_promoted_at == null)
+        && (!('published_at' in data) || data.published_at == null)
+        && ('deleted_at' in data) && data.deleted_at == request.time
+        && ('deleted_by' in data) && data.deleted_by == request.auth.uid
+        && ('trash_expires_at' in data) && data.trash_expires_at is timestamp
+        && data.row_version is int
+        && data.row_version >= 1
+        && data.updated_at == request.time
+        && data.diff(old).affectedKeys().hasOnly([
+          'is_deleted', 'deleted_at', 'deleted_by', 'trash_expires_at',
+          'status', 'priority', 'headline_promoted_at', 'published_at',
+          'row_version', 'updated_at'
+        ]);
+    }
+
+    function isValidAdminRestoreUpdate(data, old, articleId) {
+      return data.keys().hasAll(['id', 'author_id', 'is_deleted', 'status', 'priority', 'row_version', 'updated_at'])
+        && data.id == articleId
+        && (!('id' in old) || data.id == old.id)
+        && (!('author_id' in old) || data.author_id == old.author_id)
+        && ('is_deleted' in old) && old.is_deleted == true
+        && data.is_deleted == false
+        && data.status == 'draft'
+        && data.priority == 'normal'
+        && (!('deleted_at' in data) || data.deleted_at == null)
+        && (!('deleted_by' in data) || data.deleted_by == null)
+        && (!('trash_expires_at' in data) || data.trash_expires_at == null)
+        && data.row_version is int
+        && data.row_version >= 1
+        && data.updated_at == request.time
+        && data.diff(old).affectedKeys().hasOnly([
+          'is_deleted', 'deleted_at', 'deleted_by', 'trash_expires_at',
+          'status', 'priority', 'row_version', 'updated_at'
+        ]);
+    }
+
+    function isValidAdminWorkflowUpdate(data, old, articleId) {
+      return data.keys().hasAll(['id', 'author_id', 'status', 'priority', 'content_version', 'row_version', 'updated_at'])
+        && data.id == articleId
+        && (!('id' in old) || data.id == old.id)
+        && (!('author_id' in old) || data.author_id == old.author_id)
+        && (!('created_at' in old) || (('created_at' in data) && data.created_at == old.created_at))
+        && (!('is_deleted' in old) || old.is_deleted != true)
+        && ('status' in old) && old.status is string && old.status.size() <= 32
+        && ('content_version' in old) && old.content_version is int && old.content_version >= 1
+        && data.row_version is int && data.row_version >= 1
+        && (!('row_version' in old) || !(old.row_version is int) || data.row_version == old.row_version + 1)
+        && data.updated_at == request.time
+        && isValidStatus(data.status)
+        && isValidPriority(data.priority)
+        && (
+          // Action 4: Admin Set Priority (Pending Review, Revision Required, Unpublished, or Published) + headline_promoted_at
+          (
+            old.status in ['pending_review', 'revision_required', 'unpublished', 'published']
+            && data.status == old.status
+            && (data.priority != 'headline' || (('headline_promoted_at' in data) && data.headline_promoted_at == request.time))
+            && (data.priority == 'headline' || !('headline_promoted_at' in data) || data.headline_promoted_at == null)
+            && data.diff(old).affectedKeys().hasOnly([
+              'priority', 'headline_promoted_at', 'row_version', 'updated_at'
+            ])
+          )
+          // Action 5: Admin Approve & Publish / Re-publish (from Pending Review, Revision Required, or Unpublished)
+          || (
+            old.status in ['pending_review', 'revision_required', 'unpublished']
+            && data.status == 'published'
+            && ('last_reviewed_version' in data) && data.last_reviewed_version == old.content_version
+            && (!('revision_note' in data) || data.revision_note == null)
+            && ('published_at' in data) && data.published_at == request.time
+            && (data.priority != 'headline' || (('headline_promoted_at' in data) && data.headline_promoted_at == request.time))
+            && (data.priority == 'headline' || !('headline_promoted_at' in data) || data.headline_promoted_at == null)
+            && ('headline' in data) && data.headline is string && data.headline.size() >= 3 && data.headline.size() <= 200
+            && ('body' in data) && data.body is string && data.body.size() >= 10 && data.body.size() <= 250000
+            && data.diff(old).affectedKeys().hasOnly([
+              'status', 'priority', 'headline_promoted_at', 'published_at',
+              'last_reviewed_version', 'revision_note', 'row_version', 'updated_at'
+            ])
+          )
+          // Action 6: Admin Request Revision (Pending Review -> Revision Required, reason required, reset priority to normal)
+          || (
+            old.status == 'pending_review'
+            && data.status == 'revision_required'
+            && data.priority == 'normal'
+            && (!('headline_promoted_at' in data) || data.headline_promoted_at == null)
+            && ('revision_note' in data) && data.revision_note is string
+            && data.revision_note.size() >= 3 && data.revision_note.size() <= 1000
+            && ('last_reviewed_version' in data) && data.last_reviewed_version == old.content_version
+            && data.diff(old).affectedKeys().hasOnly([
+              'status', 'priority', 'headline_promoted_at', 'revision_note',
+              'last_reviewed_version', 'row_version', 'updated_at'
+            ])
+          )
+          // Action 7: Admin Unpublish (Published -> Unpublished, priority reset to normal, published_at null)
+          || (
+            old.status == 'published'
+            && data.status == 'unpublished'
+            && data.priority == 'normal'
+            && (!('headline_promoted_at' in data) || data.headline_promoted_at == null)
+            && (!('published_at' in data) || data.published_at == null)
+            && data.diff(old).affectedKeys().hasOnly([
+              'status', 'priority', 'headline_promoted_at', 'published_at',
+              'row_version', 'updated_at'
+            ])
+          )
+        );
+    }
+
+    function isValidArticleUpdate(data, old, articleId) {
+      return (
+        // Action 8: Admin Move to Trash (evaluated first so legacy/untouched fields cannot cause CEL errors)
+        (isAdmin() && isValidAdminTrashUpdate(data, old, articleId))
+        // Action 9: Admin Restore from Trash
+        || (isAdmin() && isValidAdminRestoreUpdate(data, old, articleId))
+        // Actions 4-7: Admin Workflow Transitions (Priority, Approve & Publish, Request Revision, Unpublish)
+        || (isAdmin() && isValidAdminWorkflowUpdate(data, old, articleId))
+        // Actions 1-3 & 10: Full-Shape Content Edits, Submissions & Author Snapshot Sync
+        || (
+          isValidArticleShape(data, articleId)
+          && (!('id' in old) || data.id == old.id)
+          && ('author_id' in old) && data.author_id == old.author_id
+          && ('created_at' in old) && data.created_at == old.created_at
+          && (!('row_version' in old) || !(old.row_version is int) || data.row_version == old.row_version + 1)
+          && ('content_version' in old) && old.content_version is int
+          && ('status' in old) && old.status is string && old.status.size() <= 32
+          && (
+            // Action 1: Owner (Reporter or Admin) saves Draft, Revision Required, or Unpublished edits
+            (
+              isStaffWriter()
+              && (!('is_deleted' in old) || old.is_deleted != true)
+              && old.author_id == request.auth.uid
+              && old.status in ['draft', 'revision_required', 'unpublished']
+              && data.status == old.status
+              && data.priority == 'normal'
+              && data.content_version == old.content_version + 1
+              && (!('published_at' in data) || data.published_at == null)
+              && data.diff(old).affectedKeys().hasOnly([
+                'category_id', 'slug', 'headline', 'subtitle', 'body',
+                'featured_image_url', 'featured_image_caption', 'featured_image_credit',
+                'featured_image_alt', 'keywords', 'content_version', 'row_version', 'updated_at'
+              ])
+            )
+            // Action 2: Owner (or Admin) submits or resubmits Draft/Revision Required/Unpublished for review
+            || (
+              isStaffWriter()
+              && (!('is_deleted' in old) || old.is_deleted != true)
+              && (old.author_id == request.auth.uid || isAdmin())
+              && old.status in ['draft', 'revision_required', 'unpublished']
+              && data.status == 'pending_review'
+              && data.priority == 'normal'
+              && data.content_version >= old.content_version
+              && data.content_version <= old.content_version + 1
+              && data.headline.size() >= 3
+              && data.body.size() >= 10
+              && ('submitted_at' in data) && data.submitted_at == request.time
+              && (!('published_at' in data) || data.published_at == null)
+              && data.diff(old).affectedKeys().hasOnly([
+                'category_id', 'slug', 'headline', 'subtitle', 'body',
+                'featured_image_url', 'featured_image_caption', 'featured_image_credit',
+                'featured_image_alt', 'keywords', 'status', 'priority', 'content_version',
+                'row_version', 'submitted_at', 'updated_at'
+              ])
+            )
+            // Action 3: Admin directly edits any active article (Draft, Pending Review, Revision Required, Unpublished, or Published)
+            || (
+              isAdmin()
+              && (!('is_deleted' in old) || old.is_deleted != true)
+              && old.status in ['draft', 'pending_review', 'revision_required', 'unpublished', 'published']
+              && data.status == old.status
+              && data.content_version == old.content_version + 1
+              && data.diff(old).affectedKeys().hasOnly([
+                'category_id', 'slug', 'headline', 'subtitle', 'body',
+                'featured_image_url', 'featured_image_caption', 'featured_image_credit',
+                'featured_image_alt', 'keywords', 'content_version', 'row_version', 'updated_at'
+              ])
+            )
+            // Action 10: Author Display Name Snapshot Sync (when author renames profile)
+            || (
+              (isBootstrapAdmin() || isActiveUser())
+              && old.author_id == request.auth.uid
+              && ('priority' in old) && data.status == old.status
+              && data.priority == old.priority
+              && data.content_version == old.content_version
+              && data.diff(old).affectedKeys().hasOnly([
+                'author_name_snapshot', 'row_version', 'updated_at'
+              ])
+            )
+          )
+        )
+      );
+    }
+
+    function isValidMediaAssetCreate(data, mediaId) {
+      return data.keys().hasAll([
+          'id', 'article_id', 'uploaded_by', 'object_key', 'purpose',
+          'mime_type', 'byte_size', 'upload_state', 'is_published', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'id', 'article_id', 'uploaded_by', 'object_key', 'kind', 'purpose',
+          'mime_type', 'byte_size', 'width', 'height', 'caption', 'credit',
+          'alt_text', 'youtube_id', 'youtube_url', 'thumbnail_url',
+          'upload_state', 'data_url', 'is_published', 'created_at', 'updated_at'
+        ])
+        && data.id == mediaId
+        && isValidId(data.article_id)
+        && data.uploaded_by == request.auth.uid
+        && data.object_key is string && data.object_key.size() >= 1 && data.object_key.size() <= 256
+        && (!('kind' in data) || data.kind in ['photo', 'video'])
+        && data.purpose in ['featured', 'body']
+        && data.mime_type in ['image/jpeg', 'image/png', 'image/webp', 'video/youtube']
+        && data.byte_size is int && data.byte_size >= 0 && data.byte_size <= 5000000
+        && (!('width' in data) || data.width == null || (data.width is int && data.width >= 0))
+        && (!('height' in data) || data.height == null || (data.height is int && data.height >= 0))
+        && (!('caption' in data) || data.caption == null || (data.caption is string && data.caption.size() <= 240))
+        && (!('credit' in data) || data.credit == null || (data.credit is string && data.credit.size() <= 120))
+        && (!('alt_text' in data) || data.alt_text == null || (data.alt_text is string && data.alt_text.size() <= 240))
+        && (!('youtube_id' in data) || data.youtube_id == null || (data.youtube_id is string && data.youtube_id.size() <= 32))
+        && (!('youtube_url' in data) || data.youtube_url == null || (data.youtube_url is string && data.youtube_url.size() <= 300))
+        && (!('thumbnail_url' in data) || data.thumbnail_url == null || (data.thumbnail_url is string && data.thumbnail_url.size() <= 300))
+        && data.upload_state in ['uploading', 'ready', 'failed']
+        && (!('data_url' in data) || data.data_url == null || (data.data_url is string && data.data_url.size() <= 400000))
+        && data.is_published == false
+        && data.created_at == request.time
+        && data.updated_at == request.time;
+    }
+
+    function isValidMediaAssetUpdate(data, old) {
+      return data.keys().hasAll([
+          'id', 'article_id', 'uploaded_by', 'object_key', 'purpose',
+          'mime_type', 'byte_size', 'upload_state', 'is_published', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'id', 'article_id', 'uploaded_by', 'object_key', 'kind', 'purpose',
+          'mime_type', 'byte_size', 'width', 'height', 'caption', 'credit',
+          'alt_text', 'youtube_id', 'youtube_url', 'thumbnail_url',
+          'upload_state', 'data_url', 'is_published', 'created_at', 'updated_at'
+        ])
+        && data.id == old.id
+        && data.article_id == old.article_id
+        && data.uploaded_by == old.uploaded_by
+        && data.object_key == old.object_key
+        && data.purpose == old.purpose
+        && data.mime_type in ['image/jpeg', 'image/png', 'image/webp', 'video/youtube']
+        && data.byte_size is int && data.byte_size >= 0 && data.byte_size <= 5000000
+        && data.upload_state in ['uploading', 'ready', 'failed']
+        && data.is_published is bool
+        && data.created_at == old.created_at
+        && data.updated_at == request.time;
+    }
+
+    function isValidCommentCreate(data, commentId) {
+      return data.keys().hasAll([
+          'id', 'article_id', 'author_id', 'author_name_snapshot',
+          'author_role_snapshot', 'body', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'id', 'article_id', 'parent_comment_id', 'author_id',
+          'author_name_snapshot', 'author_role_snapshot', 'author_photo_url',
+          'body', 'created_at', 'updated_at'
+        ])
+        && data.id == commentId
+        && isValidId(data.article_id)
+        && (!('parent_comment_id' in data) || data.parent_comment_id == null || isValidId(data.parent_comment_id))
+        && data.author_id == request.auth.uid
+        && data.author_name_snapshot is string && data.author_name_snapshot.size() >= 1 && data.author_name_snapshot.size() <= 80
+        && data.author_role_snapshot in ['reader', 'reporter', 'admin']
+        && (!('author_photo_url' in data) || data.author_photo_url == null || (data.author_photo_url is string && data.author_photo_url.size() <= 60000))
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1000
+        && data.created_at == request.time
+        && data.updated_at == request.time;
+    }
+
+    function isValidArticleKeyword(data) {
+      return data.keys().hasAll(['article_id', 'author_id', 'keyword', 'normalized_keyword', 'is_published', 'created_at'])
+        && data.keys().hasOnly(['article_id', 'author_id', 'keyword', 'normalized_keyword', 'is_published', 'created_at'])
+        && isValidId(data.article_id)
+        && isValidId(data.author_id)
+        && data.keyword is string && data.keyword.size() >= 1 && data.keyword.size() <= 40
+        && data.normalized_keyword is string && data.normalized_keyword.size() >= 1 && data.normalized_keyword.size() <= 40
+        && data.is_published is bool
+        && data.created_at is timestamp;
+    }
+
+    function isValidArticleReview(data, reviewId) {
+      return data.keys().hasAll(['id', 'article_id', 'admin_id', 'content_version', 'event', 'created_at'])
+        && data.keys().hasOnly(['id', 'article_id', 'admin_id', 'content_version', 'event', 'note', 'decided_priority', 'created_at'])
+        && data.id == reviewId
+        && isValidId(data.article_id)
+        && data.admin_id == request.auth.uid
+        && data.content_version is int && data.content_version >= 1
+        && data.event in ['viewed', 'revision_requested', 'published']
+        && (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 1000))
+        && (data.event != 'revision_requested' || (data.note is string && data.note.size() >= 3))
+        && (!('decided_priority' in data) || data.decided_priority == null || isValidPriority(data.decided_priority))
+        && data.created_at == request.time;
+    }
+
+    function isValidAuditEvent(data, eventId) {
+      return data.keys().hasAll(['id', 'action', 'target_type', 'result', 'created_at'])
+        && data.keys().hasOnly([
+          'id', 'actor_id', 'article_id', 'action', 'target_type', 'target_id',
+          'request_key', 'old_status', 'new_status', 'old_priority', 'new_priority',
+          'content_version', 'result', 'created_at'
+        ])
+        && data.id == eventId
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 64
+        && data.target_type is string && data.target_type.size() >= 1 && data.target_type.size() <= 40
+        && data.result in ['success', 'failure']
+        && (!('actor_id' in data) || data.actor_id == null || (data.actor_id is string && data.actor_id.size() <= 128))
+        && (!('article_id' in data) || data.article_id == null || (data.article_id is string && data.article_id.size() <= 128))
+        && (!('target_id' in data) || data.target_id == null || (data.target_id is string && data.target_id.size() <= 128))
+        && (!('request_key' in data) || data.request_key == null || (data.request_key is string && data.request_key.size() <= 128))
+        && (!('old_status' in data) || data.old_status == null || (data.old_status is string && data.old_status.size() <= 32))
+        && (!('new_status' in data) || data.new_status == null || (data.new_status is string && data.new_status.size() <= 32))
+        && (!('old_priority' in data) || data.old_priority == null || (data.old_priority is string && data.old_priority.size() <= 32))
+        && (!('new_priority' in data) || data.new_priority == null || (data.new_priority is string && data.new_priority.size() <= 32))
+        && (!('content_version' in data) || data.content_version == null || data.content_version is int)
+        && data.created_at == request.time;
+    }
+
+    function isValidAnalyticsEvent(data, eventId) {
+      return data.keys().hasAll([
+          'event_id', 'event_type', 'occurred_at', 'date_key',
+          'page_type', 'visitor_kind', 'device_type'
+        ])
+        && data.keys().hasOnly([
+          'event_id', 'event_type', 'occurred_at', 'date_key',
+          'page_type', 'article_id', 'article_title', 'visitor_key',
+          'visitor_kind', 'device_type'
+        ])
+        && data.event_id == eventId
+        && data.event_type == 'page_view'
+        && data.occurred_at == request.time
+        && data.date_key is string && data.date_key.size() == 10 && data.date_key.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.page_type in ['home', 'category', 'search', 'article_detail']
+        && (!('article_id' in data) || data.article_id == null || (data.article_id is string && data.article_id.size() <= 128))
+        && (!('article_title' in data) || data.article_title == null || (data.article_title is string && data.article_title.size() <= 200))
+        && (!('visitor_key' in data) || data.visitor_key == null || (data.visitor_key is string && data.visitor_key.size() <= 128))
+        && data.visitor_kind in ['new', 'returning', 'unknown']
+        && data.device_type in ['mobile', 'desktop', 'tablet', 'unknown'];
+    }
+
+    function isValidAnalyticsDaily(data) {
+      return data.keys().hasAll(['date', 'metric', 'dimension', 'dimension_key', 'value', 'calculated_at'])
+        && data.keys().hasOnly(['date', 'metric', 'dimension', 'dimension_key', 'value', 'calculated_at'])
+        && data.date is string && data.date.size() == 10 && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.metric is string && data.metric.size() >= 1 && data.metric.size() <= 40
+        && data.dimension is string && data.dimension.size() >= 1 && data.dimension.size() <= 40
+        && data.dimension_key is string && data.dimension_key.size() >= 1 && data.dimension_key.size() <= 128
+        && data.value is int && data.value >= 0
+        && data.calculated_at == request.time;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Rules
+    // -------------------------------------------------------------------------
+
+    // 1. Users (PII isolated to owner & admin; owner can update own display_name)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin());
+      allow list: if isSignedIn() && (existing().id == request.auth.uid || isAdmin());
+      allow create: if isValidId(userId)
+        && isSignedIn()
+        && request.auth.uid == userId
+        && isValidUserCreate(incoming(), userId)
+        && (
+          (isBootstrapAdmin() && incoming().role == 'admin')
+          || (
+            !isBootstrapAdmin()
+            && request.auth.token.email != null
+            && exists(/databases/$(database)/documents/user_invites/$(request.auth.token.email.lower()))
+            && incoming().role == get(/databases/$(database)/documents/user_invites/$(request.auth.token.email.lower())).data.role
+          )
+          || (!isBootstrapAdmin() && incoming().role == 'reader')
+        );
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && isValidUserUpdate(incoming(), existing())
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'is_active', 'display_name', 'updated_at'])
+            && !(existing().email.lower() in ['wowhapjs@gmail.com', 'wowhapjs2@gmail.com'] && (incoming().role != 'admin' || incoming().is_active != true))
+          )
+          || (
+            request.auth.uid == userId
+            && (isBootstrapAdmin() || existing().is_active == true)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['display_name', 'photo_url', 'updated_at'])
+            && incoming().role == existing().role
+            && incoming().is_active == existing().is_active
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 1b. Public Author Profiles (Non-PII display names for live article/comment attribution)
+    match /author_profiles/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if isValidId(existing().id);
+      allow create, update: if isValidId(userId)
+        && isSignedIn()
+        && (request.auth.uid == userId || isAdmin())
+        && isValidAuthorProfile(incoming(), userId);
+      allow delete: if false;
+    }
+
+    // 2. User Invites
+    match /user_invites/{inviteId} {
+      allow get: if isValidInviteId(inviteId) && isSignedIn() && (isAdmin() || (request.auth.token.email != null && inviteId.lower() == request.auth.token.email.lower()));
+      allow list: if isAdmin();
+      allow create: if isValidInviteId(inviteId) && isAdmin() && isValidUserInvite(incoming(), inviteId) && incoming().created_at == request.time;
+      allow update: if isValidInviteId(inviteId) && isAdmin() && isValidUserInvite(incoming(), inviteId) && incoming().created_at == existing().created_at && incoming().diff(existing()).affectedKeys().hasOnly(['display_name', 'role', 'updated_at']);
+      allow delete: if isValidInviteId(inviteId) && isAdmin();
+    }
+
+    // 3. Categories (Dynamic Admin-managed sections)
+    match /categories/{categoryId} {
+      allow get: if isValidCategoryId(categoryId);
+      allow list: if isValidCategoryId(existing().slug);
+      allow create: if isValidCategoryId(categoryId) && isAdmin() && isValidCategory(incoming(), categoryId);
+      allow update: if isValidCategoryId(categoryId) && isAdmin() && isValidCategory(incoming(), categoryId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sort_order', 'updated_at']);
+      allow delete: if isValidCategoryId(categoryId) && isAdmin();
+    }
+
+    // 4. Articles (4-state lifecycle + 30-day Admin Trash; Staff Writers create/edit; Admin review, priority & revision editing)
+    match /articles/{articleId} {
+      allow get: if isValidId(articleId) && (
+        (
+          existing().status == 'published'
+          && (!('is_deleted' in existing()) || existing().is_deleted != true)
+        )
+        || (isSignedIn() && (existing().author_id == request.auth.uid || isAdmin()))
+      );
+      allow list: if (
+          existing().status == 'published'
+          && (!('is_deleted' in existing()) || existing().is_deleted != true)
+        )
+        || (isSignedIn() && (existing().author_id == request.auth.uid || isAdmin()));
+
+      allow create: if isValidId(articleId)
+        && isSignedIn()
+        && isValidArticleShape(incoming(), articleId)
+        && incoming().created_at == request.time
+        && (!('is_deleted' in incoming()) || incoming().is_deleted != true)
+        && (
+          // Standard Staff Writer Create (Reporter or Admin): strictly Draft + Normal + owner
+          (
+            isStaffWriter()
+            && incoming().author_id == request.auth.uid
+            && incoming().status == 'draft'
+            && incoming().priority == 'normal'
+            && incoming().content_version == 1
+            && incoming().row_version == 1
+            && (!('submitted_at' in incoming()) || incoming().submitted_at == null)
+            && (!('published_at' in incoming()) || incoming().published_at == null)
+          )
+          // One-time Bootstrap Admin Seed (strictly seed_ prefixed docs only)
+          || (
+            isBootstrapAdmin()
+            && articleId.matches('^seed_[a-zA-Z0-9_\\-]+$')
+            && incoming().author_id == request.auth.uid
+          )
+        );
+
+      allow update: if isValidId(articleId)
+        && isSignedIn()
+        && isValidArticleUpdate(incoming(), existing(), articleId);
+
+      allow delete: if isValidId(articleId) && isAdmin();
+    }
+
+    // 5. Media Assets (Article-scoped attachments: Reporters & Admins can upload/manage)
+    match /media_assets/{mediaId} {
+      allow get: if isValidId(mediaId) && (
+        existing().is_published == true
+        || (isSignedIn() && (existing().uploaded_by == request.auth.uid || isAdmin()))
+      );
+      allow list: if existing().is_published == true
+        || (isSignedIn() && (existing().uploaded_by == request.auth.uid || isAdmin()));
+      allow create: if isValidId(mediaId)
+        && isStaffWriter()
+        && isValidMediaAssetCreate(incoming(), mediaId)
+        && (
+          !exists(/databases/$(database)/documents/articles/$(incoming().article_id))
+          || get(/databases/$(database)/documents/articles/$(incoming().article_id)).data.author_id == request.auth.uid
+          || isAdmin()
+        );
+      allow update: if isValidId(mediaId)
+        && isSignedIn()
+        && isValidMediaAssetUpdate(incoming(), existing())
+        && (
+          (
+            isStaffWriter()
+            && (existing().uploaded_by == request.auth.uid || isAdmin())
+            && incoming().is_published == existing().is_published
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'upload_state', 'caption', 'credit', 'alt_text', 'data_url',
+              'byte_size', 'width', 'height', 'mime_type', 'updated_at'
+            ])
+          )
+          || (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['is_published', 'updated_at'])
+          )
+        );
+      allow delete: if isValidId(mediaId) && (
+        (
+          isStaffWriter()
+          && existing().uploaded_by == request.auth.uid
+          && existing().is_published == false
+        )
+        || isAdmin()
+      );
+    }
+
+    // 6. Article Comments & Nested Replies (No anonymous users; Google signed-in users only)
+    match /comments/{commentId} {
+      allow get: if isValidId(commentId) && isValidId(existing().article_id);
+      allow list: if isValidId(existing().article_id);
+      allow create: if isValidId(commentId)
+        && (isBootstrapAdmin() || isActiveUser())
+        && isValidCommentCreate(incoming(), commentId)
+        && (
+          !('parent_comment_id' in incoming())
+          || incoming().parent_comment_id == null
+          || exists(/databases/$(database)/documents/comments/$(incoming().parent_comment_id))
+        );
+      allow update: if isValidId(commentId)
+        && (isBootstrapAdmin() || isActiveUser())
+        && existing().author_id == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().article_id == existing().article_id
+        && incoming().author_id == existing().author_id
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().author_name_snapshot is string
+        && incoming().author_name_snapshot.size() >= 1
+        && incoming().author_name_snapshot.size() <= 80
+        && (!('author_photo_url' in incoming()) || incoming().author_photo_url == null || (incoming().author_photo_url is string && incoming().author_photo_url.size() <= 60000))
+        && incoming().body is string && incoming().body.size() >= 1 && incoming().body.size() <= 1000
+        && incoming().diff(existing()).affectedKeys().hasOnly(['body', 'author_name_snapshot', 'author_photo_url', 'updated_at']);
+      allow delete: if isValidId(commentId)
+        && (isBootstrapAdmin() || isActiveUser())
+        && (existing().author_id == request.auth.uid || isAdmin());
+    }
+
+    // 7. Article Keywords
+    match /article_keywords/{keywordId} {
+      allow get: if isValidId(keywordId) && (
+        existing().is_published == true
+        || (isSignedIn() && (existing().author_id == request.auth.uid || isAdmin()))
+      );
+      allow list: if existing().is_published == true
+        || (isSignedIn() && (existing().author_id == request.auth.uid || isAdmin()));
+      allow create: if isValidId(keywordId)
+        && isStaffWriter()
+        && isValidArticleKeyword(incoming())
+        && incoming().author_id == request.auth.uid
+        && incoming().created_at == request.time
+        && incoming().is_published == false;
+      allow update: if isValidId(keywordId)
+        && isAdmin()
+        && isValidArticleKeyword(incoming())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['is_published']);
+      allow delete: if isValidId(keywordId) && (
+        (
+          isStaffWriter()
+          && existing().author_id == request.auth.uid
+          && existing().is_published == false
+        )
+        || isAdmin()
+      );
+    }
+
+    // 8. Article Reviews
+    match /article_reviews/{reviewId} {
+      allow get: if isValidId(reviewId) && isSignedIn() && (
+        isAdmin()
+        || (
+          isStaffWriter()
+          && exists(/databases/$(database)/documents/articles/$(existing().article_id))
+          && get(/databases/$(database)/documents/articles/$(existing().article_id)).data.author_id == request.auth.uid
+        )
+      );
+      allow list: if isAdmin();
+      allow create: if isValidId(reviewId)
+        && isAdmin()
+        && isValidArticleReview(incoming(), reviewId)
+        && exists(/databases/$(database)/documents/articles/$(incoming().article_id));
+      allow update, delete: if false;
+    }
+
+    // 9. Audit Events
+    match /audit_events/{eventId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(eventId)
+        && isSignedIn()
+        && isStaffWriter()
+        && isValidAuditEvent(incoming(), eventId)
+        && (!('actor_id' in incoming()) || incoming().actor_id == null || incoming().actor_id == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    // 10. Analytics Events
+    match /analytics_events/{eventId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(eventId) && isValidAnalyticsEvent(incoming(), eventId);
+      allow update, delete: if false;
+    }
+
+    // 11. Analytics Daily
+    match /analytics_daily/{dailyId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(dailyId) && isAdmin() && isValidAnalyticsDaily(incoming());
+      allow delete: if false;
+    }
+  }
+}

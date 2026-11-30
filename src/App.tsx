@@ -1,0 +1,1887 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import { INITIAL_CATEGORIES } from './data/seedData';
+import { auth, testConnection } from './firebase';
+import {
+  adminApproveAndPublish,
+  adminBulkApprove,
+  adminCreateCategory,
+  adminCreateUserInvite,
+  adminDeleteCategory,
+  adminDeleteUserInvite,
+  adminMoveArticleToTrash,
+  adminPermanentlyDeleteArticle,
+  adminPurgeExpiredTrash,
+  adminRequestRevision,
+  adminRestoreArticleFromTrash,
+  adminSaveCategoryOrder,
+  adminSetArticlePriority,
+  adminUnpublishArticle,
+  adminUpdateUserRoleAndActive,
+  createArticleComment,
+  deleteArticleComment,
+  ensureUserProfile,
+  fetchAllArticlesForAdmin,
+  fetchAllUsers,
+  fetchArticleForCms,
+  fetchCategories,
+  fetchCommentsForArticle,
+  fetchMediaAssetsForArticle,
+  fetchMyArticles,
+  fetchPublicAuthorDirectory,
+  fetchPublishedArticleBySlug,
+  fetchPublishedArticles,
+  fetchPublishedMediaAssetsForArticle,
+  fetchReviewedArticleVersions,
+  fetchUserInvites,
+  getAnalyticsConsent,
+  makeId,
+  recordAdminReviewOpened,
+  recordPublicPageView,
+  refreshUserProfile,
+  removeMediaAssetRecord,
+  saveMediaAssetRecord,
+  saveReporterDraft,
+  saveYouTubeMediaAssetRecord,
+  seedInitialNewsroomIfEmpty,
+  setAnalyticsConsent,
+  signInWithGoogleAndSync,
+  signOutAccount,
+  submitReporterArticle,
+  updateOwnDisplayName,
+  updateOwnPhotoUrl,
+} from './services/newsroomService';
+import {
+  AnalyticsSummary,
+  Article,
+  ArticleComment,
+  ArticlePriority,
+  Category,
+  CategorySlug,
+  EditorDraftState,
+  MediaAsset,
+  PageId,
+  TabTaskState,
+  UserInvite,
+  UserProfile,
+  UserRole,
+} from './types';
+import {
+  compressAndStripExifImage,
+  dehydrateMediaUrlsForStorage,
+  extractInlineDataImagesFromHtml,
+  formatUserFacingError,
+} from './utils/formatting';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { PublicShell } from './components/PublicShell';
+import {
+  ArticleDetailView,
+  CategoryView,
+  HomeView,
+  NotFoundView,
+  SearchResultsView,
+} from './components/PublicViews';
+import { SignInView } from './components/SignInView';
+import { CmsShell } from './components/CmsShell';
+import { ArticleEditorView, MyArticlesView } from './components/ReporterViews';
+import { ArticlePreviewReviewView } from './components/ArticlePreviewReviewView';
+import {
+  AdminDashboardView,
+  ArticleApprovalView,
+  CategoryManagementView,
+  UserManagementView,
+} from './components/AdminViews';
+import { FooterTabBar, getFooterTabsForUser } from './components/FooterTabBar';
+
+function createEmptyDraft(articleId: string | null = null): EditorDraftState {
+  return {
+    articleId,
+    draftArticleId: articleId || makeId('art'),
+    category_id: 'common',
+    headline: '',
+    subtitle: '',
+    body: '<p></p>',
+    keywords: [],
+    featured_image_url: '',
+    featured_image_caption: '',
+    featured_image_credit: '',
+    featured_image_alt: '',
+    featured_media_id: null,
+    mediaAssets: [],
+    selectedMediaId: null,
+    drawerOpen: false,
+    drawerTab: 'photos',
+    upload_state: 'idle',
+    upload_progress: 0,
+    upload_error: null,
+    dirty: false,
+    save_status: 'idle',
+    save_error: null,
+    last_saved_at: null,
+    base_row_version: 1,
+    base_content_version: 1,
+    status: 'draft',
+    revision_note: null,
+  };
+}
+
+function articleToDraft(art: Article, mediaAssets: MediaAsset[] = []): EditorDraftState {
+  return {
+    articleId: art.id,
+    draftArticleId: art.id,
+    category_id: art.category_id,
+    headline: art.headline,
+    subtitle: art.subtitle || '',
+    body: art.body || '<p></p>',
+    keywords: [...art.keywords],
+    featured_image_url: art.featured_image_url || '',
+    featured_image_caption: art.featured_image_caption || '',
+    featured_image_credit: art.featured_image_credit || '',
+    featured_image_alt: art.featured_image_alt || '',
+    featured_media_id: null,
+    mediaAssets,
+    selectedMediaId: null,
+    drawerOpen: false,
+    drawerTab: 'photos',
+    upload_state: art.featured_image_url ? 'ready' : 'idle',
+    upload_progress: art.featured_image_url ? 100 : 0,
+    upload_error: null,
+    dirty: false,
+    save_status: 'idle',
+    save_error: null,
+    last_saved_at: art.updated_at,
+    base_row_version: art.row_version,
+    base_content_version: art.content_version,
+    status: art.status,
+    revision_note: art.revision_note || null,
+  };
+}
+
+const DEFAULT_TASK_STATE: TabTaskState = {
+  homeScrollY: 0,
+  categorySlug: 'common',
+  categoryDisplayMode: 'image',
+  categoryLimit: 20,
+  categoryScrollY: 0,
+  searchQuery: '',
+  searchDisplayMode: 'list',
+  searchLimit: 20,
+  approvalTab: 'pending_review',
+  approvalPage: 1,
+  approvalSelectedIds: [],
+  myArticlesFilter: 'all',
+  manageSection: 'users',
+  categoryDraftOrders: {
+    common: 1,
+    sports: 2,
+    life: 3,
+    culture: 4,
+    people: 5,
+  },
+};
+
+function draftStorageKey(uid: string): string {
+  return `rwandain_editor_drafts_${uid}`;
+}
+
+function makeRequestKey(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export default function App() {
+  // Public catalog state
+  const [categories, setCategories] = useState<Category[]>(INITIAL_CATEGORIES);
+  const [publishedArticles, setPublishedArticles] = useState<Article[]>([]);
+  const [authorNames, setAuthorNames] = useState<Record<string, string>>({});
+  const [authorAvatars, setAuthorAvatars] = useState<Record<string, string | null>>({});
+  const [publicLoading, setPublicLoading] = useState<boolean>(true);
+  const [publicError, setPublicError] = useState<string | null>(null);
+  const [analyticsConsent, setAnalyticsConsentState] = useState<boolean>(() =>
+    getAnalyticsConsent()
+  );
+
+  // Auth & User state
+  const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authLoading, setAuthLoading] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Private CMS state (always cleared on sign-out)
+  const [myArticles, setMyArticles] = useState<Article[]>([]);
+  const [adminArticles, setAdminArticles] = useState<Article[]>([]);
+  const [reviewedVersions, setReviewedVersions] = useState<Record<string, number>>({});
+  const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
+  const [userInvites, setUserInvites] = useState<UserInvite[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+  const [analyticsError, setAnalyticsError] = useState<boolean>(false);
+  const [cmsLoading, setCmsLoading] = useState<boolean>(false);
+  const [cmsError, setCmsError] = useState<string | null>(null);
+
+  // Connected Navigation & Preserved Tab / Draft State
+  const [activeTabId, setActiveTabId] = useState<string>('home');
+  const [activePage, setActivePage] = useState<PageId>('P01');
+  const [returnStack, setReturnStack] = useState<{ page: PageId; tab: string } | null>(null);
+  const [activeArticleDetail, setActiveArticleDetail] = useState<Article | null>(null);
+  const [detailMediaAssets, setDetailMediaAssets] = useState<MediaAsset[]>([]);
+  const [detailComments, setDetailComments] = useState<ArticleComment[]>([]);
+  const [commentsLoading, setCommentsLoading] = useState<boolean>(false);
+  const [commentsError, setCommentsError] = useState<string | null>(null);
+  const [activeReviewArticle, setActiveReviewArticle] = useState<Article | null>(null);
+  const [reviewMediaAssets, setReviewMediaAssets] = useState<MediaAsset[]>([]);
+  const [activeDraftKey, setActiveDraftKey] = useState<string>('new');
+  const [drafts, setDrafts] = useState<Record<string, EditorDraftState>>({
+    new: createEmptyDraft(null),
+  });
+  const [taskState, setTaskState] = useState<TabTaskState>(DEFAULT_TASK_STATE);
+
+  // Touch swipe state for connected footer tabs
+  const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+
+  // Sync category orders and fallback selected category when categories change
+  useEffect(() => {
+    const map: Record<CategorySlug, number> = {};
+    for (const c of categories) {
+      map[c.slug] = c.sort_order;
+    }
+    setTaskState((prev) => ({
+      ...prev,
+      categoryDraftOrders: map,
+      categorySlug:
+        categories.length > 0 && !categories.some((c) => c.slug === prev.categorySlug)
+          ? categories[0].slug
+          : prev.categorySlug,
+    }));
+  }, [categories]);
+
+  // Persist reporter/admin drafts per user ID (dehydrated body + no large blobs to avoid quota errors)
+  useEffect(() => {
+    if (!currentUser || (currentUser.role !== 'reporter' && currentUser.role !== 'admin')) return;
+    try {
+      const serializable: Record<string, EditorDraftState> = {};
+      for (const [k, d] of Object.entries(drafts)) {
+        if (
+          d.dirty ||
+          d.headline ||
+          (d.body && d.body !== '<p></p>') ||
+          d.articleId ||
+          d.mediaAssets.length > 0
+        ) {
+          serializable[k] = {
+            ...d,
+            body: dehydrateMediaUrlsForStorage(d.body, d.mediaAssets),
+            mediaAssets: [],
+            save_status: d.save_status === 'saving' ? 'idle' : d.save_status,
+          };
+        }
+      }
+      window.localStorage.setItem(draftStorageKey(currentUser.id), JSON.stringify(serializable));
+    } catch {
+      // Ignore storage quota errors if image dataUrl is large
+    }
+  }, [drafts, currentUser]);
+
+  const clearPrivateState = useCallback((uidToPurge?: string) => {
+    if (uidToPurge) {
+      try {
+        window.localStorage.removeItem(draftStorageKey(uidToPurge));
+      } catch {
+        // Ignore
+      }
+    }
+    // Also remove any lingering newsroom draft keys
+    try {
+      const keysToDelete: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (k && k.startsWith('rwandain_editor_drafts_')) {
+          keysToDelete.push(k);
+        }
+      }
+      keysToDelete.forEach((k) => window.localStorage.removeItem(k));
+    } catch {
+      // Ignore
+    }
+
+    setMyArticles([]);
+    setAdminArticles([]);
+    setReviewedVersions({});
+    setAllUsers([]);
+    setUserInvites([]);
+    setAnalytics(null);
+    setAnalyticsError(false);
+    setCmsError(null);
+    setActiveReviewArticle(null);
+    setReviewMediaAssets([]);
+    setActiveDraftKey('new');
+    setDrafts({ new: createEmptyDraft(null) });
+    setTaskState((prev) => ({
+      ...DEFAULT_TASK_STATE,
+      categoryDraftOrders: prev.categoryDraftOrders,
+      categorySlug: prev.categorySlug,
+      categoryDisplayMode: prev.categoryDisplayMode,
+      searchDisplayMode: prev.searchDisplayMode,
+    }));
+  }, []);
+
+  // Load Public Data
+  const refreshPublicData = useCallback(async () => {
+    setPublicLoading(true);
+    setPublicError(null);
+    try {
+      const [cats, pubRes, authorDir] = await Promise.all([
+        fetchCategories(),
+        fetchPublishedArticles(),
+        fetchPublicAuthorDirectory(),
+      ]);
+      setCategories(cats);
+      setPublishedArticles(pubRes.articles);
+      setAuthorNames((prev) => ({ ...prev, ...authorDir.names }));
+      setAuthorAvatars((prev) => ({ ...prev, ...authorDir.avatars }));
+    } catch (err) {
+      setPublicError(
+        err instanceof Error ? err.message : 'Unable to fetch published stories.'
+      );
+    } finally {
+      setPublicLoading(false);
+    }
+  }, []);
+
+  // Load Private CMS Data for authenticated Reporter / Admin
+  const refreshCmsData = useCallback(async (user: UserProfile | null) => {
+    if (!user || (user.role !== 'reporter' && user.role !== 'admin')) {
+      return;
+    }
+    setCmsLoading(true);
+    setCmsError(null);
+    try {
+      if (user.display_name) {
+        setAuthorNames((prev) => ({ ...prev, [user.id]: user.display_name }));
+      }
+      setAuthorAvatars((prev) => ({ ...prev, [user.id]: user.photo_url || null }));
+      const mine = await fetchMyArticles(user.id);
+      setMyArticles(mine);
+
+      if (user.role === 'admin') {
+        const [allArts, revMap, usersList, invitesList] = await Promise.all([
+          fetchAllArticlesForAdmin(),
+          fetchReviewedArticleVersions(),
+          fetchAllUsers(),
+          fetchUserInvites(),
+        ]);
+        const purged = await adminPurgeExpiredTrash(user, allArts);
+        const latestAll = purged > 0 ? await fetchAllArticlesForAdmin() : allArts;
+        setAdminArticles(latestAll);
+        setReviewedVersions(revMap);
+        setAllUsers(usersList);
+        setUserInvites(invitesList);
+        setAuthorNames((prev) => {
+          const next = { ...prev };
+          for (const u of usersList) {
+            if (u.display_name) {
+              next[u.id] = u.display_name;
+            }
+          }
+          return next;
+        });
+        setAuthorAvatars((prev) => {
+          const next = { ...prev };
+          for (const u of usersList) {
+            next[u.id] = u.photo_url || null;
+          }
+          return next;
+        });
+
+        // Isolate analytics errors (X12) so dashboard remains operational
+        try {
+          const { fetchAdminAnalytics } = await import('./services/newsroomService');
+          const summary = await fetchAdminAnalytics();
+          setAnalytics(summary);
+          setAnalyticsError(false);
+        } catch {
+          setAnalytics(null);
+          setAnalyticsError(true);
+        }
+      }
+    } catch (err) {
+      setCmsError(
+        err instanceof Error ? err.message : 'Unable to refresh editorial workspace data.'
+      );
+    } finally {
+      setCmsLoading(false);
+    }
+  }, []);
+
+  // Bootstrap connection + Public data + Firebase Auth listener
+  useEffect(() => {
+    void testConnection();
+    void refreshPublicData();
+
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      if (!fbUser || !fbUser.email) {
+        setCurrentUser((prev) => {
+          if (prev) clearPrivateState(prev.id);
+          return null;
+        });
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const profile = await ensureUserProfile(
+          fbUser.uid,
+          fbUser.email,
+          fbUser.displayName || fbUser.email.split('@')[0],
+          fbUser.photoURL
+        );
+        setCurrentUser(profile);
+        setAuthError(null);
+
+        // Restore any preserved unsaved drafts for this authenticated user & rehydrate Firestore media
+        if (profile.role === 'reporter' || profile.role === 'admin') {
+          try {
+            const raw = window.localStorage.getItem(draftStorageKey(profile.id));
+            if (raw) {
+              const parsed = JSON.parse(raw) as Record<string, EditorDraftState>;
+              if (parsed && typeof parsed === 'object') {
+                const normalized: Record<string, EditorDraftState> = {};
+                for (const [k, d] of Object.entries(parsed)) {
+                  normalized[k] = {
+                    ...createEmptyDraft(d.articleId || null),
+                    ...d,
+                    draftArticleId: d.draftArticleId || d.articleId || makeId('art'),
+                    mediaAssets: Array.isArray(d.mediaAssets) ? d.mediaAssets : [],
+                  };
+                }
+                setDrafts((prev) => ({ new: createEmptyDraft(null), ...prev, ...normalized }));
+
+                // Reload attached media cards from Firestore for restored drafts
+                void Promise.all(
+                  Object.entries(normalized).map(async ([k, d]) => {
+                    if (!d.draftArticleId) return;
+                    try {
+                      const assets = await fetchMediaAssetsForArticle(d.draftArticleId, profile);
+                      if (assets.length > 0) {
+                        setDrafts((curr) =>
+                          curr[k]
+                            ? { ...curr, [k]: { ...curr[k], mediaAssets: assets } }
+                            : curr
+                        );
+                      }
+                    } catch {
+                      // Non-fatal
+                    }
+                  })
+                );
+              }
+            }
+          } catch {
+            // Ignore corrupt draft cache
+          }
+
+          if (profile.role === 'admin') {
+            try {
+              const seeded = await seedInitialNewsroomIfEmpty(profile);
+              if (seeded) {
+                await refreshPublicData();
+              }
+            } catch {
+              // Non-fatal if already seeded
+            }
+          }
+          await refreshCmsData(profile);
+        }
+      } catch (err) {
+        setAuthError(err instanceof Error ? err.message : 'Authentication check failed.');
+        setCurrentUser(null);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsub();
+  }, [clearPrivateState, refreshCmsData, refreshPublicData]);
+
+  const loadDetailExtras = useCallback(async (articleId: string) => {
+    setCommentsLoading(true);
+    setCommentsError(null);
+    setDetailMediaAssets([]);
+    setDetailComments([]);
+    try {
+      const [assets, cmts] = await Promise.all([
+        fetchPublishedMediaAssetsForArticle(articleId),
+        fetchCommentsForArticle(articleId),
+      ]);
+      setDetailMediaAssets(assets);
+      setDetailComments(cmts);
+    } catch (err) {
+      setCommentsError(
+        err instanceof Error ? err.message : 'Unable to load article comments.'
+      );
+    } finally {
+      setCommentsLoading(false);
+    }
+  }, []);
+
+  // Handle initial URL hash deep links (#article=slug, #category=slug, #search)
+  useEffect(() => {
+    const syncHash = async () => {
+      const hash = window.location.hash;
+      if (hash.startsWith('#article=')) {
+        const slug = decodeURIComponent(hash.slice('#article='.length));
+        const found =
+          publishedArticles.find((a) => a.slug === slug) ||
+          (await fetchPublishedArticleBySlug(slug));
+        if (found) {
+          setActiveArticleDetail(found);
+          setActivePage('P03');
+          void loadDetailExtras(found.id);
+        } else {
+          setActivePage('P20');
+        }
+      } else if (hash.startsWith('#category=')) {
+        const slug = decodeURIComponent(hash.slice('#category='.length)) as CategorySlug;
+        if (categories.some((c) => c.slug === slug)) {
+          setTaskState((prev) => ({ ...prev, categorySlug: slug }));
+          setActiveTabId('category');
+          setActivePage('P02');
+        } else {
+          setActivePage('P20');
+        }
+      } else if (hash === '#search') {
+        setActiveTabId('search');
+        setActivePage('P08');
+      }
+    };
+
+    if (!publicLoading) {
+      void syncHash();
+    }
+  }, [publicLoading, categories, loadDetailExtras]);
+
+  // Record public page views non-blockingly when public views render
+  useEffect(() => {
+    if (activePage === 'P01') {
+      void recordPublicPageView('home');
+    } else if (activePage === 'P02') {
+      void recordPublicPageView('category');
+    } else if (activePage === 'P08') {
+      void recordPublicPageView('search');
+    } else if (activePage === 'P03' && activeArticleDetail) {
+      void recordPublicPageView(
+        'article_detail',
+        activeArticleDetail.id,
+        activeArticleDetail.headline
+      );
+    }
+  }, [activePage, activeArticleDetail?.id, taskState.categorySlug]);
+
+  // ---------------------------------------------------------------------------
+  // Navigation & Connected Tab Handlers
+  // ---------------------------------------------------------------------------
+
+  const hasUnsavedNewDraft = useMemo(() => {
+    const d = drafts.new;
+    if (!d) return false;
+    return Boolean(d.dirty || d.headline.trim() || (d.body && d.body !== '<p></p>'));
+  }, [drafts.new]);
+
+  const footerTabs = useMemo(
+    () => getFooterTabsForUser(currentUser, hasUnsavedNewDraft),
+    [currentUser, hasUnsavedNewDraft]
+  );
+
+  const selectTab = useCallback(
+    (tabId: string) => {
+      setReturnStack(null);
+      setActiveTabId(tabId);
+      switch (tabId) {
+        case 'home':
+          window.location.hash = '';
+          setActivePage('P01');
+          break;
+        case 'category':
+          window.location.hash = `#category=${taskState.categorySlug}`;
+          setActivePage('P02');
+          break;
+        case 'search':
+          window.location.hash = '#search';
+          setActivePage('P08');
+          break;
+        case 'account':
+          window.location.hash = '';
+          setActivePage('P07');
+          break;
+        case 'my_articles':
+          window.location.hash = '';
+          setActivePage('P11');
+          break;
+        case 'write':
+          window.location.hash = '';
+          if (!drafts[activeDraftKey]) {
+            setActiveDraftKey('new');
+          }
+          setActivePage(activeDraftKey === 'new' ? 'P04' : 'P09');
+          break;
+        case 'dashboard':
+          window.location.hash = '';
+          setActivePage('P06');
+          break;
+        case 'approval':
+          window.location.hash = '';
+          setActivePage('P05');
+          break;
+        case 'users':
+          window.location.hash = '';
+          setActivePage(taskState.manageSection === 'categories' ? 'P13' : 'P12');
+          break;
+      }
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    },
+    [activeDraftKey, drafts, taskState.categorySlug, taskState.manageSection]
+  );
+
+  // Horizontal touch swipe between footer tabs
+  const handleTouchStart = (e: React.TouchEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (
+      target.closest(
+        '[data-no-swipe="true"], input, textarea, select, [contenteditable="true"], .no-scrollbar'
+      )
+    ) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const touch = e.touches[0];
+    swipeStartRef.current = { x: touch.clientX, y: touch.clientY, time: Date.now() };
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start) return;
+    // Only swipe between primary tab screens (not modal/stack screens like P03/P10)
+    if (activePage === 'P03' || activePage === 'P10') return;
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const dt = Date.now() - start.time;
+    if (dt > 600 || Math.abs(dx) < 72 || Math.abs(dy) > Math.abs(dx) * 0.55) {
+      return;
+    }
+    const curIndex = footerTabs.findIndex((t) => t.id === activeTabId);
+    if (curIndex === -1) return;
+    if (dx < 0 && curIndex < footerTabs.length - 1) {
+      selectTab(footerTabs[curIndex + 1].id);
+    } else if (dx > 0 && curIndex > 0) {
+      selectTab(footerTabs[curIndex - 1].id);
+    }
+  };
+
+  const openArticleDetail = async (slug: string) => {
+    setReturnStack({ page: activePage, tab: activeTabId });
+    const local = publishedArticles.find((a) => a.slug === slug);
+    if (local) {
+      setActiveArticleDetail(local);
+      setActivePage('P03');
+      window.location.hash = `#article=${encodeURIComponent(slug)}`;
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      void loadDetailExtras(local.id);
+      return;
+    }
+    const fetched = await fetchPublishedArticleBySlug(slug);
+    if (fetched) {
+      setActiveArticleDetail(fetched);
+      setActivePage('P03');
+      window.location.hash = `#article=${encodeURIComponent(slug)}`;
+      void loadDetailExtras(fetched.id);
+    } else {
+      setActivePage('P20');
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  const openCategoryPage = (slug: CategorySlug) => {
+    setTaskState((prev) => ({
+      ...prev,
+      categorySlug: slug,
+      categoryLimit: 20,
+    }));
+    setActiveTabId('category');
+    setActivePage('P02');
+    window.location.hash = `#category=${slug}`;
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  // ---------------------------------------------------------------------------
+  // Auth Handlers
+  // ---------------------------------------------------------------------------
+
+  const handleSignInGoogle = async () => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const profile = await signInWithGoogleAndSync();
+      setCurrentUser(profile);
+      if (profile.role === 'admin') {
+        await seedInitialNewsroomIfEmpty(profile);
+        await refreshPublicData();
+        await refreshCmsData(profile);
+        setActiveTabId('dashboard');
+        setActivePage('P06');
+      } else if (profile.role === 'reporter') {
+        await refreshCmsData(profile);
+        setActiveTabId('my_articles');
+        setActivePage('P11');
+      } else {
+        setActiveTabId('account');
+        setActivePage('P07');
+      }
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Google Sign-In failed or was canceled.'
+      );
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleRefreshRole = async () => {
+    if (!currentUser) return;
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const fresh = await refreshUserProfile(currentUser.id);
+      if (fresh) {
+        setCurrentUser(fresh);
+        if (fresh.role === 'reporter' || fresh.role === 'admin') {
+          await refreshCmsData(fresh);
+        }
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Could not refresh role.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleUpdateDisplayName = async (newName: string) => {
+    if (!currentUser) return;
+    const updated = await updateOwnDisplayName(currentUser.id, newName);
+    setCurrentUser(updated);
+    setAuthorNames((prev) => ({ ...prev, [updated.id]: updated.display_name }));
+
+    const patchArticles = (list: Article[]) =>
+      list.map((a) =>
+        a.author_id === updated.id && !a.id.startsWith('seed_')
+          ? { ...a, author_name_snapshot: updated.display_name }
+          : a
+      );
+
+    setPublishedArticles(patchArticles);
+    setMyArticles(patchArticles);
+    setAdminArticles(patchArticles);
+    setDetailComments((prev) =>
+      prev.map((c) =>
+        c.author_id === updated.id ? { ...c, author_name_snapshot: updated.display_name } : c
+      )
+    );
+
+    setActiveArticleDetail((prev) =>
+      prev && prev.author_id === updated.id && !prev.id.startsWith('seed_')
+        ? { ...prev, author_name_snapshot: updated.display_name }
+        : prev
+    );
+    setActiveReviewArticle((prev) =>
+      prev && prev.author_id === updated.id && !prev.id.startsWith('seed_')
+        ? { ...prev, author_name_snapshot: updated.display_name }
+        : prev
+    );
+
+    const tasks: Promise<unknown>[] = [refreshPublicData()];
+    if (activeArticleDetail) {
+      tasks.push(
+        fetchCommentsForArticle(activeArticleDetail.id)
+          .then((cmts) => setDetailComments(cmts))
+          .catch(() => undefined)
+      );
+    }
+    if (updated.role === 'reporter' || updated.role === 'admin') {
+      tasks.push(refreshCmsData(updated));
+    }
+    await Promise.all(tasks);
+  };
+
+  const handleUpdatePhoto = async (photoUrl: string | null) => {
+    if (!currentUser) return;
+    const updated = await updateOwnPhotoUrl(currentUser.id, photoUrl);
+    setCurrentUser(updated);
+    setAuthorAvatars((prev) => ({ ...prev, [updated.id]: updated.photo_url || null }));
+    setDetailComments((prev) =>
+      prev.map((c) =>
+        c.author_id === updated.id ? { ...c, author_photo_url: updated.photo_url || null } : c
+      )
+    );
+
+    const tasks: Promise<unknown>[] = [refreshPublicData()];
+    if (activeArticleDetail) {
+      tasks.push(
+        fetchCommentsForArticle(activeArticleDetail.id)
+          .then((cmts) => setDetailComments(cmts))
+          .catch(() => undefined)
+      );
+    }
+    if (updated.role === 'reporter' || updated.role === 'admin') {
+      tasks.push(refreshCmsData(updated));
+    }
+    await Promise.all(tasks);
+  };
+
+  const handleSignOut = async () => {
+    const uid = currentUser?.id;
+    setAuthLoading(true);
+    try {
+      await signOutAccount();
+    } finally {
+      clearPrivateState(uid);
+      setCurrentUser(null);
+      setActiveTabId('home');
+      setActivePage('P01');
+      window.location.hash = '';
+      setAuthLoading(false);
+    }
+  };
+
+  // Comments Handlers (Authenticated Google Users Only)
+  const handleAddComment = async (
+    articleId: string,
+    body: string,
+    parentCommentId: string | null = null
+  ) => {
+    if (!currentUser) {
+      throw new Error('Sign in with Google to comment.');
+    }
+    await createArticleComment({
+      articleId,
+      user: currentUser,
+      body,
+      parentCommentId,
+    });
+    const refreshed = await fetchCommentsForArticle(articleId);
+    setDetailComments(refreshed);
+  };
+
+  const handleDeleteComment = async (articleId: string, commentId: string) => {
+    if (!currentUser) return;
+    await deleteArticleComment(commentId);
+    const refreshed = await fetchCommentsForArticle(articleId);
+    setDetailComments(refreshed);
+  };
+
+  // ---------------------------------------------------------------------------
+  // Reporter Draft & Media Handlers (Confirm only after Firebase responds)
+  // ---------------------------------------------------------------------------
+
+  const updateDraft = useCallback(
+    (key: string, updater: (prev: EditorDraftState) => EditorDraftState) => {
+      setDrafts((prev) => {
+        const base = prev[key] || createEmptyDraft(key === 'new' ? null : key);
+        return { ...prev, [key]: updater(base) };
+      });
+    },
+    []
+  );
+
+  const handleOpenCreateNew = () => {
+    setActiveDraftKey('new');
+    setDrafts((prev) => ({
+      ...prev,
+      new: prev.new || createEmptyDraft(null),
+    }));
+    setActiveTabId('write');
+    setActivePage('P04');
+  };
+
+  const handleOpenEditArticle = async (article: Article) => {
+    let latest = article;
+    let assets: MediaAsset[] = [];
+    try {
+      const [fresh, loadedAssets] = await Promise.all([
+        fetchArticleForCms(article.id),
+        currentUser ? fetchMediaAssetsForArticle(article.id, currentUser) : Promise.resolve([]),
+      ]);
+      if (fresh) latest = fresh;
+      assets = loadedAssets;
+    } catch {
+      // Use existing snapshot if offline
+    }
+    const key = latest.id;
+    setDrafts((prev) => {
+      const existing = prev[key];
+      if (existing && existing.dirty) {
+        return {
+          ...prev,
+          [key]: {
+            ...existing,
+            mediaAssets: existing.mediaAssets.length > 0 ? existing.mediaAssets : assets,
+          },
+        };
+      }
+      return { ...prev, [key]: articleToDraft(latest, assets) };
+    });
+    setActiveDraftKey(key);
+    setActiveTabId('write');
+    setActivePage('P09');
+  };
+
+  const prepareBodyAndAssetsForSave = async (
+    key: string,
+    d: EditorDraftState
+  ): Promise<{ cleanBody: string; allAssets: MediaAsset[] }> => {
+    if (!currentUser) {
+      return { cleanBody: d.body, allAssets: d.mediaAssets };
+    }
+    const targetArticleId = d.articleId || d.draftArticleId || makeId('art');
+    const { dehydratedHtml, newAssets } = await extractInlineDataImagesFromHtml(
+      d.body,
+      d.mediaAssets,
+      async (img) =>
+        saveMediaAssetRecord({
+          articleId: targetArticleId,
+          uploaderId: currentUser.id,
+          mimeType: img.mimeType,
+          byteSize: img.byteSize,
+          width: img.width,
+          height: img.height,
+          dataUrl: img.dataUrl,
+          caption: '',
+          credit: '',
+          altText: img.altText,
+        })
+    );
+    const allAssets = newAssets.length > 0 ? [...d.mediaAssets, ...newAssets] : d.mediaAssets;
+    if (newAssets.length > 0) {
+      updateDraft(key, (prev) => ({
+        ...prev,
+        draftArticleId: targetArticleId,
+        body: dehydratedHtml,
+        mediaAssets: [...prev.mediaAssets, ...newAssets],
+      }));
+    }
+    return { cleanBody: dehydratedHtml, allAssets };
+  };
+
+  const handleSaveDraft = async (key: string): Promise<Article | null> => {
+    if (!currentUser) return null;
+    const d = drafts[key];
+    if (!d) return null;
+
+    updateDraft(key, (prev) => ({
+      ...prev,
+      save_status: 'saving',
+      save_error: null,
+    }));
+
+    try {
+      const { cleanBody, allAssets } = await prepareBodyAndAssetsForSave(key, d);
+      const saved = await saveReporterDraft({
+        articleId: d.articleId,
+        draftArticleId: d.draftArticleId,
+        author: currentUser,
+        category_id: d.category_id,
+        headline: d.headline,
+        subtitle: d.subtitle,
+        body: cleanBody,
+        knownMediaAssets: allAssets,
+        keywords: d.keywords,
+        featured_image_url: d.featured_image_url,
+        featured_image_caption: d.featured_image_caption,
+        featured_image_credit: d.featured_image_credit,
+        featured_image_alt: d.featured_image_alt,
+        expectedRowVersion: d.articleId ? d.base_row_version : undefined,
+      });
+
+      const savedDraft: EditorDraftState = {
+        ...articleToDraft(saved, allAssets),
+        selectedMediaId: d.selectedMediaId,
+        drawerOpen: d.drawerOpen,
+        drawerTab: d.drawerTab,
+        featured_media_id: d.featured_media_id,
+        save_status: 'saved',
+        dirty: false,
+      };
+      setDrafts((prev) => {
+        const next = { ...prev, [saved.id]: savedDraft };
+        if (key === 'new') {
+          next.new = createEmptyDraft(null);
+        }
+        return next;
+      });
+      if (key === 'new') {
+        setActiveDraftKey(saved.id);
+        setActivePage('P09');
+      }
+
+      if (saved.status === 'published') {
+        if (activeArticleDetail?.id === saved.id) {
+          setActiveArticleDetail(saved);
+        }
+        await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+      } else {
+        await refreshCmsData(currentUser);
+      }
+      return saved;
+    } catch (err) {
+      const msg = formatUserFacingError(err, 'Save failed.');
+      updateDraft(key, (prev) => ({
+        ...prev,
+        save_status: 'error',
+        save_error: msg,
+        dirty: true,
+      }));
+      return null;
+    }
+  };
+
+  const handleSubmitForReview = async (key: string): Promise<Article | null> => {
+    if (!currentUser) return null;
+    const d = drafts[key];
+    if (!d) return null;
+
+    updateDraft(key, (prev) => ({
+      ...prev,
+      save_status: 'saving',
+      save_error: null,
+    }));
+
+    try {
+      const { cleanBody, allAssets } = await prepareBodyAndAssetsForSave(key, d);
+      const submitted = await submitReporterArticle(
+        {
+          articleId: d.articleId,
+          draftArticleId: d.draftArticleId,
+          author: currentUser,
+          category_id: d.category_id,
+          headline: d.headline,
+          subtitle: d.subtitle,
+          body: cleanBody,
+          knownMediaAssets: allAssets,
+          keywords: d.keywords,
+          featured_image_url: d.featured_image_url,
+          featured_image_caption: d.featured_image_caption,
+          featured_image_credit: d.featured_image_credit,
+          featured_image_alt: d.featured_image_alt,
+          expectedRowVersion: d.articleId ? d.base_row_version : undefined,
+        },
+        makeRequestKey('sub')
+      );
+
+      setDrafts((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        next.new = createEmptyDraft(null);
+        return next;
+      });
+      setActiveDraftKey('new');
+      await refreshCmsData(currentUser);
+      setActiveTabId(currentUser.role === 'admin' ? 'approval' : 'my_articles');
+      setActivePage(currentUser.role === 'admin' ? 'P05' : 'P11');
+      return submitted;
+    } catch (err) {
+      const msg = formatUserFacingError(err, 'Submit failed.');
+      updateDraft(key, (prev) => ({
+        ...prev,
+        save_status: 'error',
+        save_error: msg,
+        dirty: true,
+      }));
+      return null;
+    }
+  };
+
+  const handleUploadMediaFiles = async (
+    key: string,
+    files: FileList | File[]
+  ): Promise<MediaAsset[]> => {
+    if (!currentUser) return [];
+    const targetDraft = drafts[key];
+    const targetArticleId = targetDraft?.articleId || targetDraft?.draftArticleId || makeId('art');
+    const fileArr = Array.from(files);
+    if (fileArr.length === 0) return [];
+
+    updateDraft(key, (prev) => ({
+      ...prev,
+      draftArticleId: targetArticleId,
+      upload_state: 'uploading',
+      upload_progress: 5,
+      upload_error: null,
+    }));
+
+    const uploaded: MediaAsset[] = [];
+    try {
+      for (let i = 0; i < fileArr.length; i++) {
+        const file = fileArr[i];
+        const processed = await compressAndStripExifImage(file, (pct) => {
+          const overall = Math.round(((i + pct / 100) / fileArr.length) * 100);
+          updateDraft(key, (prev) => ({ ...prev, upload_progress: overall }));
+        });
+
+        const record = await saveMediaAssetRecord({
+          articleId: targetArticleId,
+          uploaderId: currentUser.id,
+          mimeType:
+            processed.mimeType === 'image/png'
+              ? 'image/png'
+              : processed.mimeType === 'image/webp'
+              ? 'image/webp'
+              : 'image/jpeg',
+          byteSize: processed.byteSize,
+          width: processed.width,
+          height: processed.height,
+          dataUrl: processed.dataUrl,
+          caption: '',
+          credit: '',
+          altText: file.name.replace(/\.[^.]+$/, ''),
+        });
+
+        uploaded.push(record);
+
+        // Add card to Media Drawer ONLY (do NOT auto-insert into body or auto-overwrite cover)
+        updateDraft(key, (prev) => ({
+          ...prev,
+          mediaAssets: [...prev.mediaAssets, record],
+          selectedMediaId: record.id,
+        }));
+      }
+
+      updateDraft(key, (prev) => ({
+        ...prev,
+        upload_state: 'ready',
+        upload_progress: 100,
+        upload_error: null,
+      }));
+      return uploaded;
+    } catch (err) {
+      updateDraft(key, (prev) => ({
+        ...prev,
+        upload_state: 'failed',
+        upload_progress: 0,
+        upload_error: err instanceof Error ? err.message : 'Image upload failed.',
+      }));
+      throw err;
+    }
+  };
+
+  const handleAddYouTubeVideo = async (key: string, url: string) => {
+    if (!currentUser) return;
+    const targetDraft = drafts[key];
+    const targetArticleId = targetDraft?.articleId || targetDraft?.draftArticleId || makeId('art');
+    const record = await saveYouTubeMediaAssetRecord({
+      articleId: targetArticleId,
+      uploaderId: currentUser.id,
+      rawUrl: url,
+    });
+    updateDraft(key, (prev) => ({
+      ...prev,
+      draftArticleId: targetArticleId,
+      mediaAssets: [...prev.mediaAssets, record],
+      selectedMediaId: record.id,
+    }));
+  };
+
+  const handleDeleteMediaAsset = async (key: string, asset: MediaAsset) => {
+    await removeMediaAssetRecord(asset.id);
+    updateDraft(key, (prev) => {
+      const isCover =
+        prev.featured_media_id === asset.id ||
+        (asset.data_url && prev.featured_image_url === asset.data_url);
+      return {
+        ...prev,
+        mediaAssets: prev.mediaAssets.filter((a) => a.id !== asset.id),
+        selectedMediaId: prev.selectedMediaId === asset.id ? null : prev.selectedMediaId,
+        ...(isCover
+          ? {
+              featured_image_url: '',
+              featured_media_id: null,
+              featured_image_caption: '',
+              featured_image_credit: '',
+              featured_image_alt: '',
+              dirty: true,
+            }
+          : {}),
+      };
+    });
+  };
+
+  const handleOpenDraftPreview = (key: string) => {
+    const d = drafts[key];
+    if (!d || !currentUser) return;
+    const previewSnapshot: Article = {
+      id: d.articleId || d.draftArticleId || 'preview_draft',
+      author_id: currentUser.id,
+      category_id: d.category_id,
+      slug: 'preview',
+      headline: d.headline || '(Untitled Draft)',
+      subtitle: d.subtitle || null,
+      body: d.body,
+      author_name_snapshot: currentUser.display_name,
+      status: d.status,
+      priority: 'normal',
+      headline_promoted_at: null,
+      content_version: d.base_content_version,
+      row_version: d.base_row_version,
+      revision_note: d.revision_note || null,
+      featured_image_url: d.featured_image_url || null,
+      featured_image_caption: d.featured_image_caption || null,
+      featured_image_credit: d.featured_image_credit || null,
+      featured_image_alt: d.featured_image_alt || null,
+      keywords: d.keywords,
+      created_at: new Date().toISOString(),
+      updated_at: d.last_saved_at || new Date().toISOString(),
+    };
+    setReturnStack({ page: activePage, tab: activeTabId });
+    setReviewMediaAssets(d.mediaAssets);
+    setActiveReviewArticle(previewSnapshot);
+    setActivePage('P10');
+  };
+
+  // ---------------------------------------------------------------------------
+  // Admin Operations Handlers
+  // ---------------------------------------------------------------------------
+
+  const handleOpenAdminReview = async (article: Article) => {
+    let latest = article;
+    let assets: MediaAsset[] = [];
+    try {
+      const [fresh, loadedAssets] = await Promise.all([
+        fetchArticleForCms(article.id),
+        currentUser ? fetchMediaAssetsForArticle(article.id, currentUser) : Promise.resolve([]),
+      ]);
+      if (fresh) latest = fresh;
+      assets = loadedAssets;
+    } catch {
+      // Use existing snapshot
+    }
+    setReturnStack({ page: activePage, tab: activeTabId });
+    setReviewMediaAssets(assets);
+    setActiveReviewArticle(latest);
+    setActivePage('P10');
+  };
+
+  const handleMarkReviewed = async (article: Article) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    await recordAdminReviewOpened(article, currentUser);
+    setReviewedVersions((prev) => ({
+      ...prev,
+      [article.id]: article.content_version,
+    }));
+  };
+
+  const handleAdminPriority = async (article: Article, priority: ArticlePriority) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const updated = await adminSetArticlePriority(
+      article.id,
+      priority,
+      article.row_version,
+      currentUser
+    );
+    if (activeReviewArticle?.id === updated.id) {
+      setActiveReviewArticle(updated);
+    }
+    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+  };
+
+  const handleAdminApprove = async (
+    article: Article,
+    priority: ArticlePriority
+  ): Promise<boolean> => {
+    if (!currentUser || currentUser.role !== 'admin') return false;
+    const reviewedVer = reviewedVersions[article.id] || article.content_version;
+    const updated = await adminApproveAndPublish(
+      article.id,
+      priority,
+      article.row_version,
+      reviewedVer,
+      currentUser,
+      makeRequestKey('pub')
+    );
+    if (activeReviewArticle?.id === updated.id) {
+      setActiveReviewArticle(updated);
+    }
+    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    return true;
+  };
+
+  const handleAdminBulkApprove = async (list: Article[]) => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      return { publishedCount: 0, failedItems: [] };
+    }
+    const res = await adminBulkApprove(list, reviewedVersions, currentUser);
+    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    return res;
+  };
+
+  const handleAdminRequestRevision = async (
+    article: Article,
+    reason: string
+  ): Promise<boolean> => {
+    if (!currentUser || currentUser.role !== 'admin') return false;
+    const updated = await adminRequestRevision(
+      article.id,
+      reason,
+      article.row_version,
+      currentUser
+    );
+    if (activeReviewArticle?.id === updated.id) {
+      setActiveReviewArticle(updated);
+    }
+    await refreshCmsData(currentUser);
+    return true;
+  };
+
+  const handleAdminUnpublish = async (article: Article): Promise<boolean> => {
+    if (!currentUser || currentUser.role !== 'admin') return false;
+    const updated = await adminUnpublishArticle(
+      article.id,
+      article.row_version,
+      currentUser
+    );
+    if (activeReviewArticle?.id === updated.id) {
+      setActiveReviewArticle(updated);
+    }
+    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    return true;
+  };
+
+  const handleAdminRepublish = async (
+    article: Article,
+    priority: ArticlePriority
+  ): Promise<boolean> => {
+    if (!currentUser || currentUser.role !== 'admin') return false;
+    const updated = await adminApproveAndPublish(
+      article.id,
+      priority,
+      article.row_version,
+      article.content_version,
+      currentUser,
+      makeRequestKey('repub')
+    );
+    if (activeReviewArticle?.id === updated.id) {
+      setActiveReviewArticle(updated);
+    }
+    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    return true;
+  };
+
+  const handleAdminMoveToTrash = async (article: Article): Promise<boolean> => {
+    if (!currentUser || currentUser.role !== 'admin') return false;
+    await adminMoveArticleToTrash(article.id, article.row_version, currentUser);
+    if (activeReviewArticle?.id === article.id) {
+      setActiveReviewArticle(null);
+    }
+    if (activeArticleDetail?.id === article.id) {
+      setActiveArticleDetail(null);
+    }
+    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    return true;
+  };
+
+  const handleAdminRestoreFromTrash = async (article: Article): Promise<boolean> => {
+    if (!currentUser || currentUser.role !== 'admin') return false;
+    await adminRestoreArticleFromTrash(article.id, article.row_version, currentUser);
+    await refreshCmsData(currentUser);
+    return true;
+  };
+
+  const handleAdminPermanentDelete = async (article: Article): Promise<boolean> => {
+    if (!currentUser || currentUser.role !== 'admin') return false;
+    await adminPermanentlyDeleteArticle(article.id, currentUser);
+    await refreshCmsData(currentUser);
+    return true;
+  };
+
+  const handleAdminUpdateUser = async (
+    userId: string,
+    role: UserRole,
+    isActive: boolean
+  ) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    await adminUpdateUserRoleAndActive(userId, role, isActive, currentUser);
+    await refreshCmsData(currentUser);
+  };
+
+  const handleAdminCreateInvite = async (
+    email: string,
+    displayName: string,
+    role: 'reporter' | 'admin'
+  ) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    await adminCreateUserInvite(email, displayName, role, currentUser);
+    await refreshCmsData(currentUser);
+  };
+
+  const handleAdminDeleteInvite = async (email: string) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    await adminDeleteUserInvite(email);
+    await refreshCmsData(currentUser);
+  };
+
+  const handleAdminSaveCategories = async () => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const updated = await adminSaveCategoryOrder(
+      taskState.categoryDraftOrders,
+      categories,
+      currentUser
+    );
+    setCategories(updated);
+    void refreshPublicData();
+  };
+
+  const handleAdminCreateCategory = async (name: string) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const updated = await adminCreateCategory(name, categories, currentUser);
+    setCategories(updated);
+    void refreshPublicData();
+  };
+
+  const handleAdminDeleteCategory = async (categoryId: string) => {
+    if (!currentUser || currentUser.role !== 'admin') return;
+    const updated = await adminDeleteCategory(categoryId, categories, currentUser);
+    setCategories(updated);
+    void refreshPublicData();
+  };
+
+  // ---------------------------------------------------------------------------
+  // Determine Shell & Render Active View
+  // ---------------------------------------------------------------------------
+
+  const isCmsPage = ['P04', 'P05', 'P06', 'P09', 'P10', 'P11', 'P12', 'P13'].includes(
+    activePage
+  );
+
+  // Enforce role access on CMS screens
+  const canAccessCms =
+    currentUser && (currentUser.role === 'reporter' || currentUser.role === 'admin');
+  const isAdminOnlyPage = ['P05', 'P06', 'P12', 'P13'].includes(activePage);
+  const accessBlocked =
+    isCmsPage &&
+    (!canAccessCms || (isAdminOnlyPage && currentUser?.role !== 'admin'));
+
+  const cmsTitle = useMemo(() => {
+    switch (activePage) {
+      case 'P04':
+        return 'Create Article';
+      case 'P05':
+        return 'Article Approval';
+      case 'P06':
+        return 'Admin Dashboard';
+      case 'P09':
+        return 'Edit Article';
+      case 'P10':
+        return currentUser?.role === 'admin' ? 'Editorial Review' : 'Article Preview';
+      case 'P11':
+        return 'My Articles';
+      case 'P12':
+        return 'User Management';
+      case 'P13':
+        return 'Category Management';
+      default:
+        return 'Editorial Desk';
+    }
+  }, [activePage, currentUser?.role]);
+
+  const navigateCmsPage = (page: PageId) => {
+    setReturnStack(null);
+    if (page === 'P04') {
+      handleOpenCreateNew();
+      return;
+    }
+    if (page === 'P06') setActiveTabId('dashboard');
+    else if (page === 'P05') setActiveTabId('approval');
+    else if (page === 'P11') setActiveTabId('my_articles');
+    else if (page === 'P12') {
+      setTaskState((prev) => ({ ...prev, manageSection: 'users' }));
+      setActiveTabId('users');
+    } else if (page === 'P13') {
+      setTaskState((prev) => ({ ...prev, manageSection: 'categories' }));
+      setActiveTabId('users');
+    }
+    setActivePage(page);
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  };
+
+  if (!authReady && isCmsPage) {
+    return (
+      <div className="min-h-screen bg-[#F7F7F7] flex items-center justify-center p-6 text-sm font-semibold text-gray-600">
+        Verifying Rwanda in session...
+      </div>
+    );
+  }
+
+  return (
+    <ErrorBoundary onResetHome={() => selectTab('home')}>
+      <div
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
+        className="min-h-screen"
+      >
+        {accessBlocked || activePage === 'P07' ? (
+          <PublicShell
+            categories={categories}
+            activePage="P07"
+            currentUser={currentUser}
+            analyticsConsent={analyticsConsent}
+            onToggleConsent={(granted) => {
+              setAnalyticsConsent(granted);
+              setAnalyticsConsentState(granted);
+            }}
+            onNavigateHome={() => selectTab('home')}
+            onNavigateCategory={openCategoryPage}
+            onNavigateSearch={() => selectTab('search')}
+            onNavigateSignIn={() => selectTab('account')}
+            onNavigateCms={() =>
+              navigateCmsPage(currentUser?.role === 'admin' ? 'P06' : 'P11')
+            }
+          >
+            <SignInView
+              currentUser={currentUser}
+              authLoading={authLoading}
+              authError={
+                accessBlocked
+                  ? 'You must be signed in with Reporter or Administrator permissions to access this workspace.'
+                  : authError
+              }
+              onSignInGoogle={handleSignInGoogle}
+              onRefreshRole={handleRefreshRole}
+              onUpdateDisplayName={handleUpdateDisplayName}
+              onUpdatePhoto={handleUpdatePhoto}
+              onSignOut={handleSignOut}
+              onBackHome={() => selectTab('home')}
+              onOpenCms={() =>
+                navigateCmsPage(currentUser?.role === 'admin' ? 'P06' : 'P11')
+              }
+            />
+          </PublicShell>
+        ) : isCmsPage && currentUser ? (
+          <CmsShell
+            title={cmsTitle}
+            currentUser={currentUser}
+            activePage={activePage}
+            onNavigatePage={navigateCmsPage}
+            onNavigateAccount={() => selectTab('account')}
+            onNavigatePublicHome={() => selectTab('home')}
+            onSignOut={handleSignOut}
+          >
+            {activePage === 'P11' && (
+              <MyArticlesView
+                articles={myArticles}
+                categories={categories}
+                currentUser={currentUser}
+                loading={cmsLoading}
+                error={cmsError}
+                activeFilter={taskState.myArticlesFilter}
+                hasUnsavedNewDraft={hasUnsavedNewDraft}
+                onChangeFilter={(f) =>
+                  setTaskState((prev) => ({ ...prev, myArticlesFilter: f }))
+                }
+                onRefresh={() => void refreshCmsData(currentUser)}
+                onCreateNew={handleOpenCreateNew}
+                onEditArticle={(art) => void handleOpenEditArticle(art)}
+                onPreviewArticle={async (art) => {
+                  setReturnStack({ page: 'P11', tab: 'my_articles' });
+                  setActiveReviewArticle(art);
+                  setReviewMediaAssets([]);
+                  setActivePage('P10');
+                  try {
+                    const assets = await fetchMediaAssetsForArticle(art.id, currentUser);
+                    setReviewMediaAssets(assets);
+                  } catch {
+                    // Non-fatal
+                  }
+                }}
+              />
+            )}
+
+            {(activePage === 'P04' || activePage === 'P09') && (
+              <ArticleEditorView
+                draftKey={activeDraftKey}
+                draft={
+                  drafts[activeDraftKey] ||
+                  createEmptyDraft(activeDraftKey === 'new' ? null : activeDraftKey)
+                }
+                categories={categories}
+                currentUser={currentUser}
+                onUpdateDraft={updateDraft}
+                onSaveDraft={handleSaveDraft}
+                onSubmitForReview={handleSubmitForReview}
+                onUploadMediaFiles={handleUploadMediaFiles}
+                onAddYouTubeVideo={handleAddYouTubeVideo}
+                onDeleteMediaAsset={handleDeleteMediaAsset}
+                onOpenPreview={handleOpenDraftPreview}
+                onBackToMyArticles={() => navigateCmsPage('P11')}
+              />
+            )}
+
+            {activePage === 'P10' && activeReviewArticle && (
+              <ArticlePreviewReviewView
+                article={activeReviewArticle}
+                mediaAssets={reviewMediaAssets}
+                categories={categories}
+                authorNames={authorNames}
+                authorAvatars={authorAvatars}
+                currentUser={currentUser}
+                isReviewedLatest={
+                  reviewedVersions[activeReviewArticle.id] ===
+                  activeReviewArticle.content_version
+                }
+                onMarkReviewed={handleMarkReviewed}
+                onChangePriority={handleAdminPriority}
+                onApprovePublish={handleAdminApprove}
+                onRequestRevision={handleAdminRequestRevision}
+                onUnpublish={handleAdminUnpublish}
+                onEditInEditor={(art) => void handleOpenEditArticle(art)}
+                onBack={() => {
+                  if (returnStack) {
+                    setActiveTabId(returnStack.tab);
+                    setActivePage(returnStack.page);
+                    setReturnStack(null);
+                  } else {
+                    navigateCmsPage(currentUser.role === 'admin' ? 'P05' : 'P11');
+                  }
+                }}
+              />
+            )}
+
+            {activePage === 'P06' && currentUser.role === 'admin' && (
+              <AdminDashboardView
+                articles={adminArticles}
+                users={allUsers}
+                categories={categories}
+                authorNames={authorNames}
+                authorAvatars={authorAvatars}
+                currentUser={currentUser}
+                analytics={analytics}
+                analyticsError={analyticsError}
+                loading={cmsLoading}
+                onRefresh={() => void refreshCmsData(currentUser)}
+                onJumpToApproval={(tab) => {
+                  setTaskState((prev) => ({
+                    ...prev,
+                    approvalTab: tab,
+                    approvalPage: 1,
+                  }));
+                  navigateCmsPage('P05');
+                }}
+                onReviewArticle={(art) => void handleOpenAdminReview(art)}
+                onNavigatePage={navigateCmsPage}
+              />
+            )}
+
+            {activePage === 'P05' && currentUser.role === 'admin' && (
+              <ArticleApprovalView
+                articles={adminArticles}
+                categories={categories}
+                authorNames={authorNames}
+                authorAvatars={authorAvatars}
+                currentUser={currentUser}
+                reviewedVersions={reviewedVersions}
+                activeTab={taskState.approvalTab}
+                page={taskState.approvalPage}
+                selectedIds={taskState.approvalSelectedIds}
+                loading={cmsLoading}
+                onChangeTab={(tab) =>
+                  setTaskState((prev) => ({
+                    ...prev,
+                    approvalTab: tab,
+                    approvalPage: 1,
+                    approvalSelectedIds: [],
+                  }))
+                }
+                onChangePage={(p) =>
+                  setTaskState((prev) => ({ ...prev, approvalPage: p }))
+                }
+                onChangeSelectedIds={(ids) =>
+                  setTaskState((prev) => ({ ...prev, approvalSelectedIds: ids }))
+                }
+                onRefresh={() => void refreshCmsData(currentUser)}
+                onReviewArticle={(art) => void handleOpenAdminReview(art)}
+                onEditArticle={(art) => void handleOpenEditArticle(art)}
+                onBulkApprove={handleAdminBulkApprove}
+                onQuickPriorityChange={handleAdminPriority}
+                onQuickUnpublish={handleAdminUnpublish}
+                onQuickRepublish={handleAdminRepublish}
+                onMoveToTrash={handleAdminMoveToTrash}
+                onRestoreFromTrash={handleAdminRestoreFromTrash}
+                onPermanentDelete={handleAdminPermanentDelete}
+              />
+            )}
+
+            {activePage === 'P12' && currentUser.role === 'admin' && (
+              <UserManagementView
+                users={allUsers}
+                invites={userInvites}
+                currentUser={currentUser}
+                loading={cmsLoading}
+                onRefresh={() => void refreshCmsData(currentUser)}
+                onUpdateUser={handleAdminUpdateUser}
+                onCreateInvite={handleAdminCreateInvite}
+                onDeleteInvite={handleAdminDeleteInvite}
+              />
+            )}
+
+            {activePage === 'P13' && currentUser.role === 'admin' && (
+              <CategoryManagementView
+                categories={categories}
+                articles={adminArticles}
+                draftOrders={taskState.categoryDraftOrders}
+                onChangeOrder={(slug, order) =>
+                  setTaskState((prev) => ({
+                    ...prev,
+                    categoryDraftOrders: {
+                      ...prev.categoryDraftOrders,
+                      [slug]: order,
+                    },
+                  }))
+                }
+                onSaveOrder={handleAdminSaveCategories}
+                onCreateCategory={handleAdminCreateCategory}
+                onDeleteCategory={handleAdminDeleteCategory}
+              />
+            )}
+          </CmsShell>
+        ) : (
+          <PublicShell
+            categories={categories}
+            activePage={activePage}
+            activeCategorySlug={taskState.categorySlug}
+            currentUser={currentUser}
+            analyticsConsent={analyticsConsent}
+            onToggleConsent={(granted) => {
+              setAnalyticsConsent(granted);
+              setAnalyticsConsentState(granted);
+            }}
+            onNavigateHome={() => selectTab('home')}
+            onNavigateCategory={openCategoryPage}
+            onNavigateSearch={() => selectTab('search')}
+            onNavigateSignIn={() => selectTab('account')}
+            onNavigateCms={() =>
+              navigateCmsPage(currentUser?.role === 'admin' ? 'P06' : 'P11')
+            }
+          >
+            {activePage === 'P01' && (
+              <HomeView
+                articles={publishedArticles}
+                categories={categories}
+                authorNames={authorNames}
+                authorAvatars={authorAvatars}
+                currentUser={currentUser}
+                loading={publicLoading}
+                error={publicError}
+                onRetry={() => void refreshPublicData()}
+                onOpenArticle={(slug) => void openArticleDetail(slug)}
+                onOpenCategory={openCategoryPage}
+                onOpenSearch={() => selectTab('search')}
+              />
+            )}
+
+            {activePage === 'P02' && (
+              <CategoryView
+                categorySlug={taskState.categorySlug}
+                articles={publishedArticles}
+                categories={categories}
+                authorNames={authorNames}
+                authorAvatars={authorAvatars}
+                currentUser={currentUser}
+                displayMode={taskState.categoryDisplayMode}
+                visibleLimit={taskState.categoryLimit}
+                onChangeDisplayMode={(mode) =>
+                  setTaskState((prev) => ({ ...prev, categoryDisplayMode: mode }))
+                }
+                onLoadMore={() =>
+                  setTaskState((prev) => ({
+                    ...prev,
+                    categoryLimit: prev.categoryLimit + 20,
+                  }))
+                }
+                onOpenArticle={(slug) => void openArticleDetail(slug)}
+              />
+            )}
+
+            {activePage === 'P08' && (
+              <SearchResultsView
+                articles={publishedArticles}
+                categories={categories}
+                authorNames={authorNames}
+                authorAvatars={authorAvatars}
+                currentUser={currentUser}
+                queryText={taskState.searchQuery}
+                displayMode={taskState.searchDisplayMode}
+                visibleLimit={taskState.searchLimit}
+                error={publicError}
+                onChangeQuery={(q) =>
+                  setTaskState((prev) => ({
+                    ...prev,
+                    searchQuery: q,
+                    searchLimit: 20,
+                  }))
+                }
+                onChangeDisplayMode={(mode) =>
+                  setTaskState((prev) => ({ ...prev, searchDisplayMode: mode }))
+                }
+                onLoadMore={() =>
+                  setTaskState((prev) => ({
+                    ...prev,
+                    searchLimit: prev.searchLimit + 20,
+                  }))
+                }
+                onRetry={() => void refreshPublicData()}
+                onOpenArticle={(slug) => void openArticleDetail(slug)}
+              />
+            )}
+
+            {activePage === 'P03' && activeArticleDetail && (
+              <ArticleDetailView
+                article={activeArticleDetail}
+                mediaAssets={detailMediaAssets}
+                categories={categories}
+                authorNames={authorNames}
+                authorAvatars={authorAvatars}
+                comments={detailComments}
+                commentsLoading={commentsLoading}
+                commentsError={commentsError}
+                currentUser={currentUser}
+                onOpenCategory={openCategoryPage}
+                onNavigateSignIn={() => selectTab('account')}
+                onAddComment={handleAddComment}
+                onDeleteComment={handleDeleteComment}
+                onRetryComments={(id) => void loadDetailExtras(id)}
+                onBack={() => {
+                  window.location.hash = '';
+                  if (returnStack) {
+                    setActiveTabId(returnStack.tab);
+                    setActivePage(returnStack.page);
+                    setReturnStack(null);
+                  } else {
+                    selectTab('home');
+                  }
+                }}
+              />
+            )}
+
+            {activePage === 'P20' && (
+              <NotFoundView onReturnHome={() => selectTab('home')} />
+            )}
+          </PublicShell>
+        )}
+
+        {/* Persistent Footer Tab Bar (Connected Navigation + Draft Indicator) */}
+        <FooterTabBar
+          tabs={footerTabs}
+          activeTabId={activeTabId}
+          signedIn={Boolean(currentUser)}
+          onSelectTab={selectTab}
+        />
+      </div>
+    </ErrorBoundary>
+  );
+}

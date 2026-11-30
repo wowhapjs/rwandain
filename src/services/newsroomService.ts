@@ -1,0 +1,2236 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { signInWithPopup, signOut } from 'firebase/auth';
+import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
+import { INITIAL_CATEGORIES, resolveNewsroomAssetUrl, SAMPLE_ARTICLES } from '../data/seedData';
+import {
+  AnalyticsSummary,
+  Article,
+  ArticleComment,
+  ArticlePriority,
+  ArticleStatus,
+  Category,
+  CategorySlug,
+  MediaAsset,
+  UserInvite,
+  UserProfile,
+  UserRole,
+} from '../types';
+import {
+  createSlug,
+  dehydrateMediaUrlsForStorage,
+  detectDeviceType,
+  extractFirstBodyMediaRef,
+  getKigaliDateKey,
+  normalizeKeyword,
+  parseYouTubeUrl,
+  sanitizeArticleHtml,
+  setDynamicCategories,
+} from '../utils/formatting';
+
+export const BOOTSTRAP_ADMIN_EMAILS = ['wowhapjs@gmail.com', 'wowhapjs2@gmail.com'];
+
+export function isBootstrapAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return BOOTSTRAP_ADMIN_EMAILS.includes(email.trim().toLowerCase());
+}
+
+function toIsoString(val: unknown): string | null {
+  if (!val) return null;
+  if (typeof val === 'string') return val;
+  if (val instanceof Timestamp) return val.toDate().toISOString();
+  if (typeof (val as { toDate?: () => Date }).toDate === 'function') {
+    return (val as { toDate: () => Date }).toDate().toISOString();
+  }
+  return null;
+}
+
+function mapArticleDoc(id: string, data: Record<string, unknown>): Article {
+  return {
+    id,
+    author_id: String(data.author_id || ''),
+    category_id: (data.category_id as CategorySlug) || 'common',
+    slug: String(data.slug || id),
+    headline: String(data.headline || ''),
+    subtitle: data.subtitle ? String(data.subtitle) : null,
+    body: String(data.body || ''),
+    author_name_snapshot: String(data.author_name_snapshot || 'Staff Reporter'),
+    status: (data.status as ArticleStatus) || 'draft',
+    priority: (data.priority as ArticlePriority) || 'normal',
+    headline_promoted_at: toIsoString(data.headline_promoted_at),
+    content_version: Number(data.content_version || 1),
+    row_version: Number(data.row_version || 1),
+    last_reviewed_version:
+      data.last_reviewed_version !== undefined && data.last_reviewed_version !== null
+        ? Number(data.last_reviewed_version)
+        : null,
+    revision_note: data.revision_note ? String(data.revision_note) : null,
+    featured_image_url: resolveNewsroomAssetUrl(
+      data.featured_image_url ? String(data.featured_image_url) : null
+    ),
+    featured_image_caption: data.featured_image_caption ? String(data.featured_image_caption) : null,
+    featured_image_credit: data.featured_image_credit ? String(data.featured_image_credit) : null,
+    featured_image_alt: data.featured_image_alt ? String(data.featured_image_alt) : null,
+    keywords: Array.isArray(data.keywords) ? data.keywords.map(String) : [],
+    created_at: toIsoString(data.created_at) || new Date().toISOString(),
+    updated_at: toIsoString(data.updated_at) || new Date().toISOString(),
+    submitted_at: toIsoString(data.submitted_at),
+    published_at: toIsoString(data.published_at),
+    is_deleted: Boolean(data.is_deleted),
+    deleted_at: toIsoString(data.deleted_at),
+    deleted_by: data.deleted_by ? String(data.deleted_by) : null,
+    trash_expires_at: toIsoString(data.trash_expires_at),
+  };
+}
+
+function mapMediaDoc(id: string, d: Record<string, unknown>): MediaAsset {
+  const mime = String(d.mime_type || 'image/jpeg');
+  return {
+    id,
+    article_id: String(d.article_id || ''),
+    uploaded_by: String(d.uploaded_by || ''),
+    object_key: String(d.object_key || ''),
+    kind: d.kind === 'video' || mime === 'video/youtube' ? 'video' : 'photo',
+    purpose: d.purpose === 'featured' ? 'featured' : 'body',
+    mime_type:
+      mime === 'image/png' || mime === 'image/webp' || mime === 'video/youtube'
+        ? mime
+        : 'image/jpeg',
+    byte_size: Number(d.byte_size || 0),
+    width: d.width !== undefined && d.width !== null ? Number(d.width) : null,
+    height: d.height !== undefined && d.height !== null ? Number(d.height) : null,
+    caption: d.caption ? String(d.caption) : null,
+    credit: d.credit ? String(d.credit) : null,
+    alt_text: d.alt_text ? String(d.alt_text) : null,
+    youtube_id: d.youtube_id ? String(d.youtube_id) : null,
+    youtube_url: d.youtube_url ? String(d.youtube_url) : null,
+    thumbnail_url: d.thumbnail_url ? String(d.thumbnail_url) : null,
+    upload_state: d.upload_state === 'failed' || d.upload_state === 'uploading' ? d.upload_state : 'ready',
+    data_url: d.data_url ? String(d.data_url) : null,
+    is_published: Boolean(d.is_published),
+    created_at: toIsoString(d.created_at) || new Date().toISOString(),
+    updated_at: toIsoString(d.updated_at) || new Date().toISOString(),
+  };
+}
+
+function mapCommentDoc(id: string, d: Record<string, unknown>): ArticleComment {
+  return {
+    id,
+    article_id: String(d.article_id || ''),
+    parent_comment_id: d.parent_comment_id ? String(d.parent_comment_id) : null,
+    author_id: String(d.author_id || ''),
+    author_name_snapshot: String(d.author_name_snapshot || 'Reader'),
+    author_role_snapshot: (d.author_role_snapshot as UserRole) || 'reader',
+    author_photo_url: d.author_photo_url ? String(d.author_photo_url) : null,
+    body: String(d.body || ''),
+    created_at: toIsoString(d.created_at) || new Date().toISOString(),
+    updated_at: toIsoString(d.updated_at) || new Date().toISOString(),
+  };
+}
+
+function mapUserDoc(id: string, data: Record<string, unknown>): UserProfile {
+  return {
+    id,
+    auth_subject: String(data.auth_subject || id),
+    email: String(data.email || ''),
+    display_name: String(data.display_name || 'User'),
+    role: (data.role as UserRole) || 'reader',
+    is_active: data.is_active !== false,
+    photo_url: data.photo_url ? String(data.photo_url) : null,
+    created_at: toIsoString(data.created_at) || new Date().toISOString(),
+    updated_at: toIsoString(data.updated_at) || new Date().toISOString(),
+  };
+}
+
+export function makeId(prefix: string): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 14)
+      : Math.random().toString(36).slice(2, 14);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
+
+async function writeAuditEvent(params: {
+  actor_id?: string | null;
+  article_id?: string | null;
+  action: string;
+  target_type: string;
+  target_id?: string | null;
+  request_key?: string | null;
+  old_status?: string | null;
+  new_status?: string | null;
+  old_priority?: string | null;
+  new_priority?: string | null;
+  content_version?: number | null;
+  result: 'success' | 'failure';
+}) {
+  const id = makeId('aud');
+  try {
+    await setDoc(doc(db, 'audit_events', id), {
+      id,
+      actor_id: params.actor_id ?? null,
+      article_id: params.article_id ?? null,
+      action: params.action,
+      target_type: params.target_type,
+      target_id: params.target_id ?? null,
+      request_key: params.request_key ?? null,
+      old_status: params.old_status ?? null,
+      new_status: params.new_status ?? null,
+      old_priority: params.old_priority ?? null,
+      new_priority: params.new_priority ?? null,
+      content_version: params.content_version ?? null,
+      result: params.result,
+      created_at: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Audit event skipped:', err);
+  }
+}
+
+async function setArticleMediaPublishState(articleId: string, isPublished: boolean): Promise<void> {
+  try {
+    const q = query(collection(db, 'media_assets'), where('article_id', '==', articleId));
+    const snap = await getDocs(q);
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    for (const d of snap.docs) {
+      batch.update(d.ref, {
+        is_published: isPublished,
+        updated_at: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    console.warn('Media asset publish flag sync skipped:', err);
+  }
+}
+
+async function syncPublicAuthorProfile(
+  userId: string,
+  displayName: string,
+  photoUrl?: string | null
+): Promise<void> {
+  const clean = displayName.trim().slice(0, 80) || 'User';
+  const cleanPhoto = photoUrl ? photoUrl.slice(0, 60000) : null;
+  try {
+    await setDoc(doc(db, 'author_profiles', userId), {
+      id: userId,
+      display_name: clean,
+      photo_url: cleanPhoto,
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    console.warn('Public author profile sync skipped:', err);
+  }
+}
+
+export async function fetchPublicAuthorDirectory(): Promise<{
+  names: Record<string, string>;
+  avatars: Record<string, string | null>;
+}> {
+  try {
+    const snap = await getDocs(collection(db, 'author_profiles'));
+    const names: Record<string, string> = {};
+    const avatars: Record<string, string | null> = {};
+    for (const d of snap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const name = String(data.display_name || '').trim();
+      if (name) {
+        names[d.id] = name;
+      }
+      if (Object.prototype.hasOwnProperty.call(data, 'photo_url')) {
+        avatars[d.id] = data.photo_url ? String(data.photo_url) : null;
+      }
+    }
+    return { names, avatars };
+  } catch {
+    return { names: {}, avatars: {} };
+  }
+}
+
+export async function fetchPublicAuthorNames(): Promise<Record<string, string>> {
+  const dir = await fetchPublicAuthorDirectory();
+  return dir.names;
+}
+
+// ---------------------------------------------------------------------------
+// Authentication & User Profile Sync
+// ---------------------------------------------------------------------------
+
+export async function signInWithGoogleAndSync(): Promise<UserProfile> {
+  const result = await signInWithPopup(auth, googleProvider);
+  const fbUser = result.user;
+  if (!fbUser || !fbUser.email) {
+    throw new Error('Google sign-in did not return an email address.');
+  }
+  return ensureUserProfile(
+    fbUser.uid,
+    fbUser.email,
+    fbUser.displayName || fbUser.email.split('@')[0],
+    fbUser.photoURL
+  );
+}
+
+export async function ensureUserProfile(
+  uid: string,
+  email: string,
+  displayName: string,
+  photoUrl?: string | null
+): Promise<UserProfile> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const userRef = doc(db, 'users', uid);
+
+  let snap;
+  try {
+    snap = await getDocFromServer(userRef);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+  }
+
+  if (snap.exists()) {
+    const existing = mapUserDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (!existing.is_active) {
+      await signOut(auth);
+      throw new Error('This account has been deactivated. Contact an administrator.');
+    }
+    if (isBootstrapAdminEmail(normalizedEmail) && existing.role !== 'admin') {
+      try {
+        await updateDoc(userRef, { role: 'admin', updated_at: serverTimestamp() });
+        const refreshed = await getDocFromServer(userRef);
+        const mapped = mapUserDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+        void syncPublicAuthorProfile(mapped.id, mapped.display_name, mapped.photo_url);
+        return mapped;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
+      }
+    }
+    void syncPublicAuthorProfile(existing.id, existing.display_name, existing.photo_url);
+    return existing;
+  }
+
+  let assignedRole: UserRole = 'reader';
+  if (isBootstrapAdminEmail(normalizedEmail)) {
+    assignedRole = 'admin';
+  } else {
+    try {
+      const inviteSnap = await getDoc(doc(db, 'user_invites', normalizedEmail));
+      if (inviteSnap.exists()) {
+        const inviteData = inviteSnap.data() as Partial<UserInvite>;
+        if (inviteData.role === 'reporter' || inviteData.role === 'admin') {
+          assignedRole = inviteData.role;
+        }
+      }
+    } catch {
+      assignedRole = 'reader';
+    }
+  }
+
+  try {
+    const initialName = displayName.slice(0, 80) || 'Reader';
+    const safePhoto = photoUrl ? photoUrl.slice(0, 60000) : null;
+    await setDoc(userRef, {
+      id: uid,
+      auth_subject: uid,
+      email: normalizedEmail,
+      display_name: initialName,
+      role: assignedRole,
+      is_active: true,
+      photo_url: safePhoto,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+    await syncPublicAuthorProfile(uid, initialName, safePhoto);
+    const createdSnap = await getDocFromServer(userRef);
+    return mapUserDoc(createdSnap.id, createdSnap.data() as Record<string, unknown>);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${uid}`);
+  }
+}
+
+export async function refreshUserProfile(uid: string): Promise<UserProfile | null> {
+  try {
+    const snap = await getDocFromServer(doc(db, 'users', uid));
+    if (!snap.exists()) return null;
+    return mapUserDoc(snap.id, snap.data() as Record<string, unknown>);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+  }
+}
+
+export async function updateOwnDisplayName(userId: string, newDisplayName: string): Promise<UserProfile> {
+  const cleanName = newDisplayName.trim().slice(0, 80);
+  if (cleanName.length < 1) {
+    throw new Error('Display name cannot be empty.');
+  }
+  const ref = doc(db, 'users', userId);
+  let updatedProfile: UserProfile;
+  try {
+    await updateDoc(ref, {
+      display_name: cleanName,
+      updated_at: serverTimestamp(),
+    });
+    const refreshed = await getDocFromServer(ref);
+    updatedProfile = mapUserDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await syncPublicAuthorProfile(
+      updatedProfile.id,
+      updatedProfile.display_name,
+      updatedProfile.photo_url
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
+  }
+
+  // Best-effort snapshot sync on authored articles (excluding editorial seed samples) & comments
+  // Small chunks of 8 stay well within Firestore security-rule get() limits per batch.
+  try {
+    const [artSnap, cmtSnap] = await Promise.all([
+      getDocs(query(collection(db, 'articles'), where('author_id', '==', userId))),
+      getDocs(query(collection(db, 'comments'), where('author_id', '==', userId))),
+    ]);
+
+    const pendingOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+    for (const d of artSnap.docs) {
+      if (d.id.startsWith('seed_')) continue;
+      const data = d.data() as Record<string, unknown>;
+      if (String(data.author_name_snapshot || '') !== cleanName) {
+        const nextRowVersion = Number(data.row_version || 1) + 1;
+        pendingOps.push((b) =>
+          b.update(d.ref, {
+            author_name_snapshot: cleanName,
+            row_version: nextRowVersion,
+            updated_at: serverTimestamp(),
+          })
+        );
+      }
+    }
+    for (const d of cmtSnap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      if (String(data.author_name_snapshot || '') !== cleanName) {
+        pendingOps.push((b) =>
+          b.update(d.ref, {
+            author_name_snapshot: cleanName,
+            updated_at: serverTimestamp(),
+          })
+        );
+      }
+    }
+
+    for (let i = 0; i < pendingOps.length; i += 8) {
+      const batch = writeBatch(db);
+      for (const apply of pendingOps.slice(i, i + 8)) {
+        apply(batch);
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('Background snapshot backfill skipped (live author_profiles still active):', err);
+  }
+
+  return updatedProfile;
+}
+
+export async function updateOwnPhotoUrl(
+  userId: string,
+  photoUrl: string | null
+): Promise<UserProfile> {
+  const cleanPhoto = photoUrl ? photoUrl.slice(0, 60000) : null;
+  const ref = doc(db, 'users', userId);
+  let updatedProfile: UserProfile;
+  try {
+    await updateDoc(ref, {
+      photo_url: cleanPhoto,
+      updated_at: serverTimestamp(),
+    });
+    const refreshed = await getDocFromServer(ref);
+    updatedProfile = mapUserDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await syncPublicAuthorProfile(
+      updatedProfile.id,
+      updatedProfile.display_name,
+      updatedProfile.photo_url
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${userId}`);
+  }
+
+  try {
+    const cmtSnap = await getDocs(
+      query(collection(db, 'comments'), where('author_id', '==', userId))
+    );
+    const pendingOps: Array<(b: ReturnType<typeof writeBatch>) => void> = [];
+    for (const d of cmtSnap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const curPhoto = data.author_photo_url ? String(data.author_photo_url) : null;
+      if (curPhoto !== cleanPhoto) {
+        pendingOps.push((b) =>
+          b.update(d.ref, {
+            author_photo_url: cleanPhoto,
+            updated_at: serverTimestamp(),
+          })
+        );
+      }
+    }
+    for (let i = 0; i < pendingOps.length; i += 8) {
+      const batch = writeBatch(db);
+      for (const apply of pendingOps.slice(i, i + 8)) {
+        apply(batch);
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    console.warn('Background comment avatar backfill skipped (live author_profiles still active):', err);
+  }
+
+  return updatedProfile;
+}
+
+export async function signOutAccount(): Promise<void> {
+  await signOut(auth);
+}
+
+// ---------------------------------------------------------------------------
+// Initial Seed (Admin-only, idempotent)
+// ---------------------------------------------------------------------------
+
+export async function seedInitialNewsroomIfEmpty(adminUser: UserProfile): Promise<boolean> {
+  if (adminUser.role !== 'admin') return false;
+
+  const catQuery = query(collection(db, 'categories'), limit(1));
+  const catSnap = await getDocs(catQuery);
+
+  const pubQuery = query(collection(db, 'articles'), where('status', '==', 'published'), limit(1));
+  const pubSnap = await getDocs(pubQuery);
+
+  if (!catSnap.empty && !pubSnap.empty) {
+    return false;
+  }
+
+  const batch = writeBatch(db);
+  if (catSnap.empty) {
+    for (const cat of INITIAL_CATEGORIES) {
+      const ref = doc(db, 'categories', cat.id);
+      batch.set(ref, {
+        id: cat.id,
+        name: cat.name,
+        slug: cat.slug,
+        sort_order: cat.sort_order,
+        updated_at: serverTimestamp(),
+      });
+    }
+  }
+
+  if (pubSnap.empty && isBootstrapAdminEmail(adminUser.email)) {
+    for (const sample of SAMPLE_ARTICLES) {
+      const ref = doc(db, 'articles', sample.id);
+      batch.set(ref, {
+        id: sample.id,
+        author_id: adminUser.id,
+        category_id: sample.category_id,
+        slug: sample.slug,
+        headline: sample.headline,
+        subtitle: sample.subtitle ?? null,
+        body: sanitizeArticleHtml(sample.body),
+        author_name_snapshot: sample.author_name_snapshot,
+        status: sample.status,
+        priority: sample.priority,
+        headline_promoted_at: sample.priority === 'headline' ? serverTimestamp() : null,
+        content_version: sample.content_version,
+        row_version: sample.row_version,
+        last_reviewed_version: sample.last_reviewed_version ?? 0,
+        revision_note: sample.revision_note ?? null,
+        featured_image_url: sample.featured_image_url ?? null,
+        featured_image_caption: sample.featured_image_caption ?? null,
+        featured_image_credit: sample.featured_image_credit ?? null,
+        featured_image_alt: sample.featured_image_alt ?? null,
+        keywords: sample.keywords,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+        submitted_at: sample.submitted_at ? serverTimestamp() : null,
+        published_at: sample.status === 'published' ? serverTimestamp() : null,
+      });
+    }
+  }
+
+  await batch.commit();
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Public Queries (Published Only) & Comments
+// ---------------------------------------------------------------------------
+
+export async function fetchCategories(): Promise<Category[]> {
+  try {
+    const snap = await getDocs(collection(db, 'categories'));
+    if (snap.empty) {
+      setDynamicCategories(INITIAL_CATEGORIES);
+      return [...INITIAL_CATEGORIES];
+    }
+    const items: Category[] = snap.docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: String(data.id || d.id),
+          name: String(data.name || d.id),
+          slug: String(data.slug || d.id),
+          sort_order: Number(data.sort_order || 1),
+          updated_at: toIsoString(data.updated_at) || new Date().toISOString(),
+        };
+      })
+      .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name));
+    setDynamicCategories(items);
+    return items;
+  } catch {
+    setDynamicCategories(INITIAL_CATEGORIES);
+    return [...INITIAL_CATEGORIES];
+  }
+}
+
+export async function fetchPublishedArticles(): Promise<{ articles: Article[]; fromSeedFallback: boolean }> {
+  try {
+    const q = query(
+      collection(db, 'articles'),
+      where('status', '==', 'published'),
+      limit(120)
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) {
+      return {
+        articles: SAMPLE_ARTICLES.filter((a) => a.status === 'published' && !a.is_deleted),
+        fromSeedFallback: true,
+      };
+    }
+    const list = snap.docs
+      .map((d) => mapArticleDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((a) => !a.is_deleted)
+      .sort((a, b) => {
+        const ta = new Date(a.published_at || a.updated_at).getTime();
+        const tb = new Date(b.published_at || b.updated_at).getTime();
+        return tb - ta;
+      });
+
+    // Hydrate cover thumbnail fallback from published media_assets if featured_image_url is empty or rwmedia://
+    const needsMediaIds: string[] = [];
+    for (const art of list) {
+      if (!art.featured_image_url || art.featured_image_url.startsWith('rwmedia://')) {
+        const ref = extractFirstBodyMediaRef(art.body);
+        if (ref?.src && !ref.src.startsWith('rwmedia://')) {
+          art.featured_image_url = resolveNewsroomAssetUrl(ref.src);
+        } else {
+          needsMediaIds.push(art.id);
+        }
+      }
+    }
+
+    if (needsMediaIds.length > 0) {
+      const assetsByArticle = new Map<string, MediaAsset[]>();
+      for (let i = 0; i < needsMediaIds.length; i += 10) {
+        const chunk = needsMediaIds.slice(i, i + 10);
+        try {
+          const mediaSnap = await getDocs(
+            query(
+              collection(db, 'media_assets'),
+              where('is_published', '==', true),
+              where('article_id', 'in', chunk)
+            )
+          );
+          for (const md of mediaSnap.docs) {
+            const mapped = mapMediaDoc(md.id, md.data() as Record<string, unknown>);
+            const arr = assetsByArticle.get(mapped.article_id) || [];
+            arr.push(mapped);
+            assetsByArticle.set(mapped.article_id, arr);
+          }
+        } catch {
+          // Non-fatal fallback
+        }
+      }
+
+      for (const art of list) {
+        if (art.featured_image_url && !art.featured_image_url.startsWith('rwmedia://')) continue;
+        const assets = (assetsByArticle.get(art.id) || []).filter(
+          (a) => a.kind !== 'video' && a.mime_type !== 'video/youtube' && Boolean(a.data_url)
+        );
+        if (assets.length === 0) continue;
+        const explicitId = art.featured_image_url?.startsWith('rwmedia://')
+          ? art.featured_image_url.slice('rwmedia://'.length)
+          : extractFirstBodyMediaRef(art.body)?.mediaId;
+        const matched = (explicitId && assets.find((a) => a.id === explicitId)) || assets[0];
+        if (matched?.data_url) {
+          art.featured_image_url = matched.data_url;
+          if (!art.featured_image_alt && matched.alt_text) {
+            art.featured_image_alt = matched.alt_text;
+          }
+        }
+      }
+    }
+
+    return { articles: list, fromSeedFallback: false };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'articles?status=published');
+  }
+}
+
+export async function fetchPublishedArticleBySlug(slug: string): Promise<Article | null> {
+  try {
+    const q = query(
+      collection(db, 'articles'),
+      where('status', '==', 'published'),
+      where('slug', '==', slug),
+      limit(1)
+    );
+    const snap = await getDocs(q);
+    if (!snap.empty) {
+      const d = snap.docs[0];
+      const mapped = mapArticleDoc(d.id, d.data() as Record<string, unknown>);
+      if (mapped.is_deleted) return null;
+      return mapped;
+    }
+    const fallback = SAMPLE_ARTICLES.find((a) => a.status === 'published' && !a.is_deleted && a.slug === slug);
+    return fallback || null;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `articles/slug/${slug}`);
+  }
+}
+
+export async function fetchCommentsForArticle(articleId: string): Promise<ArticleComment[]> {
+  try {
+    const q = query(
+      collection(db, 'comments'),
+      where('article_id', '==', articleId)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapCommentDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `comments?article_id=${articleId}`);
+  }
+}
+
+export async function createArticleComment(params: {
+  articleId: string;
+  user: UserProfile;
+  body: string;
+  parentCommentId?: string | null;
+}): Promise<ArticleComment> {
+  const cleanBody = params.body.trim().slice(0, 1000);
+  if (!cleanBody) {
+    throw new Error('Comment text cannot be empty.');
+  }
+  const commentId = makeId('cmt');
+  const ref = doc(db, 'comments', commentId);
+  try {
+    await setDoc(ref, {
+      id: commentId,
+      article_id: params.articleId,
+      parent_comment_id: params.parentCommentId || null,
+      author_id: params.user.id,
+      author_name_snapshot: params.user.display_name.slice(0, 80) || 'Reader',
+      author_role_snapshot: params.user.role,
+      author_photo_url: params.user.photo_url ? params.user.photo_url.slice(0, 60000) : null,
+      body: cleanBody,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+    const snap = await getDocFromServer(ref);
+    return mapCommentDoc(snap.id, snap.data() as Record<string, unknown>);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `comments/${commentId}`);
+  }
+}
+
+export async function deleteArticleComment(commentId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'comments', commentId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `comments/${commentId}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Reporter & Writer Operations (Reporters & Admins authoring articles)
+// ---------------------------------------------------------------------------
+
+export async function fetchMyArticles(userId: string): Promise<Article[]> {
+  try {
+    const q = query(collection(db, 'articles'), where('author_id', '==', userId));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapArticleDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((a) => !a.is_deleted)
+      .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `articles?author_id=${userId}`);
+  }
+}
+
+export async function fetchArticleForCms(articleId: string): Promise<Article | null> {
+  try {
+    const snap = await getDocFromServer(doc(db, 'articles', articleId));
+    if (!snap.exists()) return null;
+    return mapArticleDoc(snap.id, snap.data() as Record<string, unknown>);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `articles/${articleId}`);
+  }
+}
+
+export const MAX_ARTICLE_BODY_STORAGE_LENGTH = 250000;
+
+export interface SaveArticleInput {
+  articleId: string | null;
+  draftArticleId: string;
+  author: UserProfile;
+  category_id: CategorySlug;
+  headline: string;
+  subtitle: string;
+  body: string;
+  knownMediaAssets?: MediaAsset[];
+  keywords: string[];
+  featured_image_url: string;
+  featured_image_caption: string;
+  featured_image_credit: string;
+  featured_image_alt: string;
+  expectedRowVersion?: number;
+}
+
+function isValidStoredSlug(slug: string): boolean {
+  return slug.length >= 3 && slug.length <= 160 && /^[a-z0-9-]+$/.test(slug);
+}
+
+function getSafeRowAndContentVersions(rawData: Record<string, unknown>): {
+  hasValidRowVer: boolean;
+  rawRowVer: number;
+  rawContentVer: number;
+} {
+  const hasValidRowVer =
+    typeof rawData.row_version === 'number' &&
+    Number.isInteger(rawData.row_version) &&
+    rawData.row_version >= 1;
+  const rawRowVer = hasValidRowVer ? Number(rawData.row_version) : 0;
+  const hasValidContentVer =
+    typeof rawData.content_version === 'number' &&
+    Number.isInteger(rawData.content_version) &&
+    rawData.content_version >= 1;
+  const rawContentVer = hasValidContentVer ? Number(rawData.content_version) : 1;
+  return { hasValidRowVer, rawRowVer, rawContentVer };
+}
+
+export async function saveReporterDraft(input: SaveArticleInput): Promise<Article> {
+  const storedBody = dehydrateMediaUrlsForStorage(input.body, input.knownMediaAssets);
+  if (storedBody.length > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
+    throw new Error(
+      `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} characters). Attach large photos through the Media Drawer instead of pasting raw text formatting.`
+    );
+  }
+  if (input.featured_image_url && input.featured_image_url.length > 400000) {
+    throw new Error('Cover image exceeds maximum size limit (400KB). Please choose a smaller photo.');
+  }
+
+  const safeHeadline = input.headline.trim().slice(0, 200);
+  const safeSubtitle = input.subtitle.trim() ? input.subtitle.trim().slice(0, 400) : null;
+  const safeCaption = input.featured_image_caption.trim()
+    ? input.featured_image_caption.trim().slice(0, 240)
+    : null;
+  const safeCredit = input.featured_image_credit.trim()
+    ? input.featured_image_credit.trim().slice(0, 120)
+    : null;
+  const safeAlt = input.featured_image_alt.trim()
+    ? input.featured_image_alt.trim().slice(0, 240)
+    : null;
+  const safeAuthorSnap = input.author.display_name.trim().slice(0, 80) || 'Staff Reporter';
+
+  const uniqueKeywords = Array.from(
+    new Set(input.keywords.map(normalizeKeyword).filter(Boolean))
+  ).slice(0, 20);
+
+  if (!input.articleId) {
+    const newId = input.draftArticleId || makeId('art');
+    const slug = createSlug(safeHeadline || 'draft-story', newId.slice(-6));
+    const articleRef = doc(db, 'articles', newId);
+
+    try {
+      await setDoc(articleRef, {
+        id: newId,
+        author_id: input.author.id,
+        category_id: input.category_id,
+        slug,
+        headline: safeHeadline,
+        subtitle: safeSubtitle,
+        body: storedBody,
+        author_name_snapshot: safeAuthorSnap,
+        status: 'draft',
+        priority: 'normal',
+        headline_promoted_at: null,
+        content_version: 1,
+        row_version: 1,
+        last_reviewed_version: 0,
+        revision_note: null,
+        featured_image_url: input.featured_image_url || null,
+        featured_image_caption: safeCaption,
+        featured_image_credit: safeCredit,
+        featured_image_alt: safeAlt,
+        keywords: uniqueKeywords,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+        submitted_at: null,
+        published_at: null,
+      });
+
+      const created = await getDocFromServer(articleRef);
+      await writeAuditEvent({
+        actor_id: input.author.id,
+        article_id: newId,
+        action: 'create_draft',
+        target_type: 'article',
+        target_id: newId,
+        new_status: 'draft',
+        new_priority: 'normal',
+        content_version: 1,
+        result: 'success',
+      });
+      return mapArticleDoc(created.id, created.data() as Record<string, unknown>);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, `articles/${newId}`);
+    }
+  }
+
+  const articleRef = doc(db, 'articles', input.articleId);
+  let wasPublished = false;
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(articleRef);
+      if (!snap.exists()) throw new Error('Article not found.');
+      const rawData = snap.data() as Record<string, unknown>;
+      const existing = mapArticleDoc(snap.id, rawData);
+      const isOwner = existing.author_id === input.author.id;
+      const isAdminEditor = input.author.role === 'admin';
+
+      if (!isOwner && !isAdminEditor) {
+        throw new Error('Access denied.');
+      }
+      if (
+        !isAdminEditor &&
+        existing.status !== 'draft' &&
+        existing.status !== 'revision_required' &&
+        existing.status !== 'unpublished'
+      ) {
+        throw new Error('Cannot edit article while pending review or published.');
+      }
+      if (existing.is_deleted) {
+        throw new Error('Restore article from Trash before editing.');
+      }
+      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+      if (
+        input.expectedRowVersion &&
+        hasValidRowVer &&
+        rawData.row_version !== input.expectedRowVersion
+      ) {
+        throw new Error('CONFLICT: Article has changed. Reload.');
+      }
+
+      wasPublished = existing.status === 'published';
+      const candidateSlug =
+        (existing.published_at || existing.submitted_at) && isValidStoredSlug(existing.slug)
+          ? existing.slug
+          : createSlug(safeHeadline || existing.headline, existing.id.slice(-6));
+
+      tx.update(articleRef, {
+        category_id: input.category_id,
+        slug: candidateSlug,
+        headline: safeHeadline,
+        subtitle: safeSubtitle,
+        body: storedBody,
+        featured_image_url: input.featured_image_url || null,
+        featured_image_caption: safeCaption,
+        featured_image_credit: safeCredit,
+        featured_image_alt: safeAlt,
+        keywords: uniqueKeywords,
+        content_version: rawContentVer + 1,
+        row_version: Math.max(1, rawRowVer + 1),
+        updated_at: serverTimestamp(),
+      });
+    });
+
+    if (wasPublished) {
+      await setArticleMediaPublishState(input.articleId, true);
+    }
+
+    const refreshed = await getDocFromServer(articleRef);
+    return mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${input.articleId}`);
+  }
+}
+
+export async function submitReporterArticle(
+  input: SaveArticleInput,
+  requestKey: string
+): Promise<Article> {
+  const storedBody = dehydrateMediaUrlsForStorage(input.body, input.knownMediaAssets);
+  const safeHeadline = input.headline.trim().slice(0, 200);
+  if (safeHeadline.length < 3) {
+    throw new Error('Headline must be at least 3 characters.');
+  }
+  if (storedBody.length < 10) {
+    throw new Error('Article body is too short.');
+  }
+  if (storedBody.length > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
+    throw new Error(
+      `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} characters). Attach large photos through the Media Drawer instead of pasting raw text formatting.`
+    );
+  }
+  if (input.featured_image_url && input.featured_image_url.length > 400000) {
+    throw new Error('Cover image exceeds maximum size limit (400KB). Please choose a smaller photo.');
+  }
+
+  const safeSubtitle = input.subtitle.trim() ? input.subtitle.trim().slice(0, 400) : null;
+  const safeCaption = input.featured_image_caption.trim()
+    ? input.featured_image_caption.trim().slice(0, 240)
+    : null;
+  const safeCredit = input.featured_image_credit.trim()
+    ? input.featured_image_credit.trim().slice(0, 120)
+    : null;
+  const safeAlt = input.featured_image_alt.trim()
+    ? input.featured_image_alt.trim().slice(0, 240)
+    : null;
+
+  const current = input.articleId
+    ? await fetchArticleForCms(input.articleId)
+    : await saveReporterDraft(input);
+
+  if (!current) throw new Error('Article not found.');
+  const articleRef = doc(db, 'articles', current.id);
+  const uniqueKeywords = Array.from(
+    new Set(input.keywords.map(normalizeKeyword).filter(Boolean))
+  ).slice(0, 20);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(articleRef);
+      if (!snap.exists()) throw new Error('Article not found.');
+      const rawData = snap.data() as Record<string, unknown>;
+      const existing = mapArticleDoc(snap.id, rawData);
+      if (existing.author_id !== input.author.id && input.author.role !== 'admin') {
+        throw new Error('Access denied.');
+      }
+      if (existing.is_deleted) {
+        throw new Error('Restore article from Trash before submitting.');
+      }
+      if (
+        existing.status !== 'draft' &&
+        existing.status !== 'revision_required' &&
+        existing.status !== 'unpublished'
+      ) {
+        throw new Error('Only Draft, Revision Required, or Unpublished articles can be submitted.');
+      }
+      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+      if (
+        input.expectedRowVersion &&
+        hasValidRowVer &&
+        rawData.row_version !== input.expectedRowVersion &&
+        input.articleId
+      ) {
+        throw new Error('CONFLICT: Article has changed. Reload.');
+      }
+
+      const nextSlug =
+        existing.submitted_at && isValidStoredSlug(existing.slug)
+          ? existing.slug
+          : createSlug(safeHeadline, existing.id.slice(-6));
+
+      tx.update(articleRef, {
+        category_id: input.category_id,
+        slug: nextSlug,
+        headline: safeHeadline,
+        subtitle: safeSubtitle,
+        body: storedBody,
+        featured_image_url: input.featured_image_url || null,
+        featured_image_caption: safeCaption,
+        featured_image_credit: safeCredit,
+        featured_image_alt: safeAlt,
+        keywords: uniqueKeywords,
+        status: 'pending_review',
+        priority: 'normal',
+        content_version: rawContentVer + 1,
+        row_version: Math.max(1, rawRowVer + 1),
+        submitted_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    });
+
+    const refreshed = await getDocFromServer(articleRef);
+    const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await writeAuditEvent({
+      actor_id: input.author.id,
+      article_id: updated.id,
+      action: 'submit_for_review',
+      target_type: 'article',
+      target_id: updated.id,
+      request_key: requestKey,
+      old_status: current.status,
+      new_status: 'pending_review',
+      content_version: updated.content_version,
+      result: 'success',
+    });
+    return updated;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${current.id}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Article-Scoped Media Assets (Photos & YouTube Videos)
+// ---------------------------------------------------------------------------
+
+export async function fetchMediaAssetsForArticle(
+  articleId: string,
+  user: UserProfile
+): Promise<MediaAsset[]> {
+  try {
+    const q =
+      user.role === 'admin'
+        ? query(collection(db, 'media_assets'), where('article_id', '==', articleId))
+        : query(
+            collection(db, 'media_assets'),
+            where('article_id', '==', articleId),
+            where('uploaded_by', '==', user.id)
+          );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => mapMediaDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, `media_assets?article_id=${articleId}`);
+  }
+}
+
+export async function fetchPublishedMediaAssetsForArticle(
+  articleId: string
+): Promise<MediaAsset[]> {
+  try {
+    const q = query(
+      collection(db, 'media_assets'),
+      where('article_id', '==', articleId),
+      where('is_published', '==', true)
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => mapMediaDoc(d.id, d.data() as Record<string, unknown>));
+  } catch {
+    return [];
+  }
+}
+
+export async function saveMediaAssetRecord(params: {
+  articleId: string;
+  uploaderId: string;
+  mimeType: 'image/jpeg' | 'image/png' | 'image/webp';
+  byteSize: number;
+  width: number;
+  height: number;
+  dataUrl: string;
+  caption: string;
+  credit: string;
+  altText: string;
+}): Promise<MediaAsset> {
+  const mediaId = makeId('med');
+  const ref = doc(db, 'media_assets', mediaId);
+  try {
+    await setDoc(ref, {
+      id: mediaId,
+      article_id: params.articleId,
+      uploaded_by: params.uploaderId,
+      object_key: `articles/${params.articleId}/${mediaId}`,
+      kind: 'photo',
+      purpose: 'body',
+      mime_type: params.mimeType,
+      byte_size: params.byteSize,
+      width: params.width,
+      height: params.height,
+      caption: params.caption.trim() ? params.caption.trim().slice(0, 240) : null,
+      credit: params.credit.trim() ? params.credit.trim().slice(0, 120) : null,
+      alt_text: params.altText.trim() ? params.altText.trim().slice(0, 240) : null,
+      youtube_id: null,
+      youtube_url: null,
+      thumbnail_url: null,
+      upload_state: 'ready',
+      data_url: params.dataUrl,
+      is_published: false,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+    const snap = await getDocFromServer(ref);
+    return mapMediaDoc(snap.id, snap.data() as Record<string, unknown>);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `media_assets/${mediaId}`);
+  }
+}
+
+export async function saveYouTubeMediaAssetRecord(params: {
+  articleId: string;
+  uploaderId: string;
+  rawUrl: string;
+}): Promise<MediaAsset> {
+  const parsed = parseYouTubeUrl(params.rawUrl);
+  if (!parsed) {
+    throw new Error('Only valid YouTube links (youtube.com or youtu.be) are allowed.');
+  }
+  const mediaId = makeId('vid');
+  const ref = doc(db, 'media_assets', mediaId);
+  try {
+    await setDoc(ref, {
+      id: mediaId,
+      article_id: params.articleId,
+      uploaded_by: params.uploaderId,
+      object_key: `articles/${params.articleId}/${mediaId}`,
+      kind: 'video',
+      purpose: 'body',
+      mime_type: 'video/youtube',
+      byte_size: 0,
+      width: 1280,
+      height: 720,
+      caption: null,
+      credit: 'YouTube',
+      alt_text: 'YouTube video',
+      youtube_id: parsed.videoId,
+      youtube_url: parsed.canonicalUrl,
+      thumbnail_url: parsed.thumbnailUrl,
+      upload_state: 'ready',
+      data_url: null,
+      is_published: false,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+    const snap = await getDocFromServer(ref);
+    return mapMediaDoc(snap.id, snap.data() as Record<string, unknown>);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `media_assets/${mediaId}`);
+  }
+}
+
+export async function removeMediaAssetRecord(mediaId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'media_assets', mediaId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `media_assets/${mediaId}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Admin Editorial Review & Publishing Operations
+// ---------------------------------------------------------------------------
+
+export async function fetchAllArticlesForAdmin(): Promise<Article[]> {
+  try {
+    const snap = await getDocs(collection(db, 'articles'));
+    return snap.docs
+      .map((d) => mapArticleDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => {
+        const ta = new Date(a.submitted_at || a.updated_at).getTime();
+        const tb = new Date(b.submitted_at || b.updated_at).getTime();
+        return tb - ta;
+      });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'articles');
+  }
+}
+
+export async function fetchReviewedArticleVersions(): Promise<Record<string, number>> {
+  try {
+    const q = query(collection(db, 'article_reviews'), where('event', '==', 'viewed'));
+    const snap = await getDocs(q);
+    const map: Record<string, number> = {};
+    for (const d of snap.docs) {
+      const data = d.data();
+      const artId = String(data.article_id || '');
+      const ver = Number(data.content_version || 0);
+      if (!map[artId] || ver > map[artId]) {
+        map[artId] = ver;
+      }
+    }
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export async function recordAdminReviewOpened(
+  article: Article,
+  adminUser: UserProfile
+): Promise<void> {
+  const reviewId = makeId('rev');
+  try {
+    await setDoc(doc(db, 'article_reviews', reviewId), {
+      id: reviewId,
+      article_id: article.id,
+      admin_id: adminUser.id,
+      content_version: article.content_version,
+      event: 'viewed',
+      note: null,
+      decided_priority: null,
+      created_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `article_reviews/${reviewId}`);
+  }
+}
+
+export async function adminSetArticlePriority(
+  articleId: string,
+  priority: ArticlePriority,
+  expectedRowVersion: number,
+  adminUser: UserProfile
+): Promise<Article> {
+  const ref = doc(db, 'articles', articleId);
+  let oldPriority: ArticlePriority = 'normal';
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Article not found.');
+      const rawData = snap.data() as Record<string, unknown>;
+      const existing = mapArticleDoc(snap.id, rawData);
+      if (existing.is_deleted) {
+        throw new Error('Restore article from Trash before changing priority.');
+      }
+      oldPriority = existing.priority;
+      if (
+        existing.status !== 'pending_review' &&
+        existing.status !== 'revision_required' &&
+        existing.status !== 'unpublished' &&
+        existing.status !== 'published'
+      ) {
+        throw new Error(
+          'Priority can only be changed on Pending Review, Revision Required, Unpublished, or Published articles.'
+        );
+      }
+      const { hasValidRowVer, rawRowVer } = getSafeRowAndContentVersions(rawData);
+      if (hasValidRowVer && rawData.row_version !== expectedRowVersion) {
+        throw new Error('CONFLICT: Article has changed. Refresh and review again.');
+      }
+      tx.update(ref, {
+        priority,
+        headline_promoted_at: priority === 'headline' ? serverTimestamp() : null,
+        row_version: Math.max(1, rawRowVer + 1),
+        updated_at: serverTimestamp(),
+      });
+    });
+
+    const refreshed = await getDocFromServer(ref);
+    const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      article_id: updated.id,
+      action: 'set_priority',
+      target_type: 'article',
+      target_id: updated.id,
+      old_priority: oldPriority,
+      new_priority: priority,
+      content_version: updated.content_version,
+      result: 'success',
+    });
+    return updated;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${articleId}`);
+  }
+}
+
+export async function adminApproveAndPublish(
+  articleId: string,
+  priority: ArticlePriority,
+  expectedRowVersion: number,
+  reviewedContentVersion: number,
+  adminUser: UserProfile,
+  requestKey: string
+): Promise<Article> {
+  const ref = doc(db, 'articles', articleId);
+  const reviewId = makeId('rev');
+  try {
+    const oldStatus = await runTransaction(db, async (tx): Promise<ArticleStatus> => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Article not found.');
+      const rawData = snap.data() as Record<string, unknown>;
+      const existing = mapArticleDoc(snap.id, rawData);
+      if (existing.is_deleted) {
+        throw new Error('Restore article from Trash before publishing.');
+      }
+      if (
+        existing.status !== 'pending_review' &&
+        existing.status !== 'revision_required' &&
+        existing.status !== 'unpublished'
+      ) {
+        throw new Error(
+          'Only Pending Review, Revision Required, or Unpublished articles can be published here.'
+        );
+      }
+      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+      if (hasValidRowVer && rawData.row_version !== expectedRowVersion) {
+        throw new Error('CONFLICT: Article has changed. Refresh and review again.');
+      }
+      if (reviewedContentVersion !== rawContentVer) {
+        throw new Error('CONFLICT: Content changed since review. Open Review Article again.');
+      }
+
+      tx.update(ref, {
+        status: 'published',
+        priority,
+        headline_promoted_at: priority === 'headline' ? serverTimestamp() : null,
+        last_reviewed_version: rawContentVer,
+        revision_note: null,
+        published_at: serverTimestamp(),
+        row_version: Math.max(1, rawRowVer + 1),
+        updated_at: serverTimestamp(),
+      });
+
+      tx.set(doc(db, 'article_reviews', reviewId), {
+        id: reviewId,
+        article_id: existing.id,
+        admin_id: adminUser.id,
+        content_version: rawContentVer,
+        event: 'published',
+        note: null,
+        decided_priority: priority,
+        created_at: serverTimestamp(),
+      });
+      return existing.status;
+    });
+
+    await setArticleMediaPublishState(articleId, true);
+
+    const refreshed = await getDocFromServer(ref);
+    const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      article_id: updated.id,
+      action: oldStatus === 'unpublished' ? 'republish' : 'approve_publish',
+      target_type: 'article',
+      target_id: updated.id,
+      request_key: requestKey,
+      old_status: oldStatus,
+      new_status: 'published',
+      new_priority: priority,
+      content_version: updated.content_version,
+      result: 'success',
+    });
+    return updated;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${articleId}`);
+  }
+}
+
+export async function adminBulkApprove(
+  articles: Article[],
+  reviewedVersions: Record<string, number>,
+  adminUser: UserProfile
+): Promise<{
+  publishedCount: number;
+  failedItems: { id: string; headline: string; reason: string }[];
+}> {
+  let publishedCount = 0;
+  const failedItems: { id: string; headline: string; reason: string }[] = [];
+
+  for (const art of articles) {
+    const revVer = reviewedVersions[art.id] || 0;
+    if (art.status !== 'pending_review') {
+      failedItems.push({ id: art.id, headline: art.headline, reason: 'Not pending review' });
+      continue;
+    }
+    if (revVer !== art.content_version) {
+      failedItems.push({
+        id: art.id,
+        headline: art.headline,
+        reason: 'Latest version not reviewed',
+      });
+      continue;
+    }
+    try {
+      await adminApproveAndPublish(
+        art.id,
+        art.priority,
+        art.row_version,
+        revVer,
+        adminUser,
+        makeId(`bulk_${art.id}`)
+      );
+      publishedCount += 1;
+    } catch (err) {
+      failedItems.push({
+        id: art.id,
+        headline: art.headline,
+        reason: err instanceof Error ? err.message.replace(/^CONFLICT:\s*/, '') : 'Approval failed',
+      });
+    }
+  }
+
+  return { publishedCount, failedItems };
+}
+
+export async function adminRequestRevision(
+  articleId: string,
+  reason: string,
+  expectedRowVersion: number,
+  adminUser: UserProfile
+): Promise<Article> {
+  const cleanReason = reason.trim();
+  if (cleanReason.length < 3) {
+    throw new Error('Revision reason is required (at least 3 characters).');
+  }
+  const ref = doc(db, 'articles', articleId);
+  const reviewId = makeId('rev');
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Article not found.');
+      const rawData = snap.data() as Record<string, unknown>;
+      const existing = mapArticleDoc(snap.id, rawData);
+      if (existing.is_deleted) {
+        throw new Error('Article is in Trash.');
+      }
+      if (existing.status !== 'pending_review') {
+        throw new Error('Only Pending Review articles can be returned for revision.');
+      }
+      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+      if (hasValidRowVer && rawData.row_version !== expectedRowVersion) {
+        throw new Error('CONFLICT: Article has changed. Refresh and review again.');
+      }
+
+      tx.update(ref, {
+        status: 'revision_required',
+        priority: 'normal',
+        headline_promoted_at: null,
+        revision_note: cleanReason.slice(0, 1000),
+        last_reviewed_version: rawContentVer,
+        row_version: Math.max(1, rawRowVer + 1),
+        updated_at: serverTimestamp(),
+      });
+
+      tx.set(doc(db, 'article_reviews', reviewId), {
+        id: reviewId,
+        article_id: existing.id,
+        admin_id: adminUser.id,
+        content_version: rawContentVer,
+        event: 'revision_requested',
+        note: cleanReason.slice(0, 1000),
+        decided_priority: 'normal',
+        created_at: serverTimestamp(),
+      });
+    });
+
+    const refreshed = await getDocFromServer(ref);
+    const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      article_id: updated.id,
+      action: 'request_revision',
+      target_type: 'article',
+      target_id: updated.id,
+      old_status: 'pending_review',
+      new_status: 'revision_required',
+      new_priority: 'normal',
+      content_version: updated.content_version,
+      result: 'success',
+    });
+    return updated;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${articleId}`);
+  }
+}
+
+export async function adminUnpublishArticle(
+  articleId: string,
+  expectedRowVersion: number,
+  adminUser: UserProfile
+): Promise<Article> {
+  const ref = doc(db, 'articles', articleId);
+  let oldPriority: ArticlePriority = 'normal';
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Article not found.');
+      const rawData = snap.data() as Record<string, unknown>;
+      const existing = mapArticleDoc(snap.id, rawData);
+      if (existing.is_deleted) {
+        throw new Error('Article is in Trash.');
+      }
+      oldPriority = existing.priority;
+      if (existing.status !== 'published') {
+        throw new Error('Only published articles can be unpublished.');
+      }
+      const { hasValidRowVer, rawRowVer } = getSafeRowAndContentVersions(rawData);
+      if (hasValidRowVer && rawData.row_version !== expectedRowVersion) {
+        throw new Error('CONFLICT: Article has changed. Refresh and review again.');
+      }
+
+      tx.update(ref, {
+        status: 'unpublished',
+        priority: 'normal',
+        headline_promoted_at: null,
+        published_at: null,
+        row_version: Math.max(1, rawRowVer + 1),
+        updated_at: serverTimestamp(),
+      });
+    });
+
+    await setArticleMediaPublishState(articleId, false);
+
+    const refreshed = await getDocFromServer(ref);
+    const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      article_id: updated.id,
+      action: 'unpublish',
+      target_type: 'article',
+      target_id: updated.id,
+      old_status: 'published',
+      new_status: 'unpublished',
+      old_priority: oldPriority,
+      new_priority: 'normal',
+      content_version: updated.content_version,
+      result: 'success',
+    });
+    return updated;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${articleId}`);
+  }
+}
+
+const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+export async function adminMoveArticleToTrash(
+  articleId: string,
+  expectedRowVersion: number,
+  adminUser: UserProfile
+): Promise<Article> {
+  const ref = doc(db, 'articles', articleId);
+  let oldStatus: ArticleStatus = 'draft';
+  let oldPriority: ArticlePriority = 'normal';
+
+  try {
+    const expiresAt = Timestamp.fromMillis(Date.now() + TRASH_RETENTION_MS);
+    const actorUid = auth.currentUser?.uid || adminUser.id;
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Article not found.');
+      const rawData = snap.data() as Record<string, unknown>;
+      const existing = mapArticleDoc(snap.id, rawData);
+      if (existing.is_deleted) {
+        throw new Error('Article is already in Trash.');
+      }
+      const hasValidRowVer =
+        typeof rawData.row_version === 'number' && Number.isInteger(rawData.row_version);
+      if (hasValidRowVer && rawData.row_version !== expectedRowVersion) {
+        throw new Error('CONFLICT: Article has changed. Refresh and try again.');
+      }
+      const rawRowVer = hasValidRowVer ? Number(rawData.row_version) : 0;
+      oldStatus = existing.status;
+      oldPriority = existing.priority;
+
+      tx.update(ref, {
+        is_deleted: true,
+        deleted_at: serverTimestamp(),
+        deleted_by: actorUid,
+        trash_expires_at: expiresAt,
+        status: 'draft',
+        priority: 'normal',
+        headline_promoted_at: null,
+        published_at: null,
+        row_version: Math.max(1, rawRowVer + 1),
+        updated_at: serverTimestamp(),
+      });
+    });
+
+    await setArticleMediaPublishState(articleId, false);
+
+    const refreshed = await getDocFromServer(ref);
+    const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      article_id: updated.id,
+      action: 'move_to_trash',
+      target_type: 'article',
+      target_id: updated.id,
+      old_status: oldStatus,
+      new_status: 'trash',
+      old_priority: oldPriority,
+      new_priority: 'normal',
+      content_version: updated.content_version,
+      result: 'success',
+    });
+    return updated;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${articleId}`);
+  }
+}
+
+export async function adminRestoreArticleFromTrash(
+  articleId: string,
+  expectedRowVersion: number,
+  adminUser: UserProfile
+): Promise<Article> {
+  const ref = doc(db, 'articles', articleId);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Article not found.');
+      const rawData = snap.data() as Record<string, unknown>;
+      const existing = mapArticleDoc(snap.id, rawData);
+      if (!existing.is_deleted) {
+        throw new Error('Article is not in Trash.');
+      }
+      const hasValidRowVer =
+        typeof rawData.row_version === 'number' && Number.isInteger(rawData.row_version);
+      if (hasValidRowVer && rawData.row_version !== expectedRowVersion) {
+        throw new Error('CONFLICT: Article has changed. Refresh and try again.');
+      }
+      const rawRowVer = hasValidRowVer ? Number(rawData.row_version) : 0;
+
+      tx.update(ref, {
+        is_deleted: false,
+        deleted_at: null,
+        deleted_by: null,
+        trash_expires_at: null,
+        status: 'draft',
+        priority: 'normal',
+        row_version: Math.max(1, rawRowVer + 1),
+        updated_at: serverTimestamp(),
+      });
+    });
+
+    const refreshed = await getDocFromServer(ref);
+    const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      article_id: updated.id,
+      action: 'restore_from_trash',
+      target_type: 'article',
+      target_id: updated.id,
+      old_status: 'trash',
+      new_status: 'draft',
+      content_version: updated.content_version,
+      result: 'success',
+    });
+    return updated;
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${articleId}`);
+  }
+}
+
+export async function adminPermanentlyDeleteArticle(
+  articleId: string,
+  adminUser: UserProfile
+): Promise<void> {
+  const ref = doc(db, 'articles', articleId);
+  try {
+    const snap = await getDocFromServer(ref);
+    if (!snap.exists()) return;
+    const existing = mapArticleDoc(snap.id, snap.data() as Record<string, unknown>);
+    if (!existing.is_deleted) {
+      throw new Error('Move article to Trash before permanently deleting it.');
+    }
+
+    const [mediaSnap, commentsSnap, keywordsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'media_assets'), where('article_id', '==', articleId))),
+      getDocs(query(collection(db, 'comments'), where('article_id', '==', articleId))),
+      getDocs(query(collection(db, 'article_keywords'), where('article_id', '==', articleId))),
+    ]);
+
+    const deleteRefs = [
+      ...mediaSnap.docs.map((d) => d.ref),
+      ...commentsSnap.docs.map((d) => d.ref),
+      ...keywordsSnap.docs.map((d) => d.ref),
+      ref,
+    ];
+
+    for (let i = 0; i < deleteRefs.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const r of deleteRefs.slice(i, i + 400)) {
+        batch.delete(r);
+      }
+      await batch.commit();
+    }
+
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      article_id: articleId,
+      action: 'permanent_delete',
+      target_type: 'article',
+      target_id: articleId,
+      old_status: 'trash',
+      new_status: 'deleted',
+      content_version: existing.content_version,
+      result: 'success',
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `articles/${articleId}`);
+  }
+}
+
+export async function adminPurgeExpiredTrash(
+  adminUser: UserProfile,
+  articles: Article[]
+): Promise<number> {
+  const now = Date.now();
+  const expired = articles.filter(
+    (a) =>
+      a.is_deleted === true &&
+      a.trash_expires_at &&
+      new Date(a.trash_expires_at).getTime() <= now
+  );
+  let purged = 0;
+  for (const item of expired) {
+    try {
+      await adminPermanentlyDeleteArticle(item.id, adminUser);
+      purged += 1;
+    } catch (err) {
+      console.warn('Auto-purge skipped for', item.id, err);
+    }
+  }
+  return purged;
+}
+
+// ---------------------------------------------------------------------------
+// Admin User & Category Management (P12 / P13)
+// ---------------------------------------------------------------------------
+
+export async function fetchAllUsers(): Promise<UserProfile[]> {
+  try {
+    const snap = await getDocs(collection(db, 'users'));
+    return snap.docs
+      .map((d) => mapUserDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => a.email.localeCompare(b.email));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'users');
+  }
+}
+
+export async function fetchUserInvites(): Promise<UserInvite[]> {
+  try {
+    const snap = await getDocs(collection(db, 'user_invites'));
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        email: String(data.email || d.id),
+        display_name: String(data.display_name || ''),
+        role: data.role === 'admin' ? 'admin' : 'reporter',
+        created_by: String(data.created_by || ''),
+        created_at: toIsoString(data.created_at) || new Date().toISOString(),
+        updated_at: toIsoString(data.updated_at) || new Date().toISOString(),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'user_invites');
+  }
+}
+
+export async function adminUpdateUserRoleAndActive(
+  targetUserId: string,
+  role: UserRole,
+  isActive: boolean,
+  adminUser: UserProfile
+): Promise<UserProfile> {
+  const ref = doc(db, 'users', targetUserId);
+  try {
+    await updateDoc(ref, {
+      role,
+      is_active: isActive,
+      updated_at: serverTimestamp(),
+    });
+    const refreshed = await getDocFromServer(ref);
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      action: 'update_user_access',
+      target_type: 'user',
+      target_id: targetUserId,
+      new_status: `${role}:${isActive ? 'active' : 'inactive'}`,
+      result: 'success',
+    });
+    return mapUserDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${targetUserId}`);
+  }
+}
+
+export async function adminCreateUserInvite(
+  email: string,
+  displayName: string,
+  role: 'reporter' | 'admin',
+  adminUser: UserProfile
+): Promise<UserInvite> {
+  const normalized = email.trim().toLowerCase();
+  const ref = doc(db, 'user_invites', normalized);
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        display_name: displayName.trim().slice(0, 80),
+        role,
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        email: normalized,
+        display_name: displayName.trim().slice(0, 80),
+        role,
+        created_by: adminUser.id,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+    const snap = await getDocFromServer(ref);
+    const data = snap.data() as Record<string, unknown>;
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      action: 'invite_user',
+      target_type: 'user_invite',
+      target_id: normalized,
+      new_status: role,
+      result: 'success',
+    });
+    return {
+      email: String(data.email),
+      display_name: String(data.display_name),
+      role: data.role === 'admin' ? 'admin' : 'reporter',
+      created_by: String(data.created_by),
+      created_at: toIsoString(data.created_at) || new Date().toISOString(),
+      updated_at: toIsoString(data.updated_at) || new Date().toISOString(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `user_invites/${normalized}`);
+  }
+}
+
+export async function adminDeleteUserInvite(email: string): Promise<void> {
+  const normalized = email.trim().toLowerCase();
+  try {
+    await deleteDoc(doc(db, 'user_invites', normalized));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `user_invites/${normalized}`);
+  }
+}
+
+export async function adminSaveCategoryOrder(
+  orders: Record<string, number>,
+  categories: Category[],
+  adminUser: UserProfile
+): Promise<Category[]> {
+  const count = categories.length;
+  if (count === 0) {
+    throw new Error('No categories available to order.');
+  }
+  const values = categories.map((c) => orders[c.slug]);
+  const validSet = new Set(values);
+  if (validSet.size !== count || values.some((v) => v < 1 || v > count || !Number.isInteger(v))) {
+    throw new Error(`Category orders must be unique numbers from 1 to ${count}.`);
+  }
+
+  try {
+    const batch = writeBatch(db);
+    for (const cat of categories) {
+      const ref = doc(db, 'categories', cat.id);
+      batch.set(
+        ref,
+        {
+          id: cat.id,
+          name: cat.name,
+          slug: cat.slug,
+          sort_order: orders[cat.slug],
+          updated_at: serverTimestamp(),
+        },
+        { merge: false }
+      );
+    }
+    await batch.commit();
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      action: 'update_category_order',
+      target_type: 'category',
+      result: 'success',
+    });
+    return await fetchCategories();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'categories');
+  }
+}
+
+export async function adminCreateCategory(
+  name: string,
+  existingCategories: Category[],
+  adminUser: UserProfile
+): Promise<Category[]> {
+  const cleanName = name.trim().replace(/\s+/g, ' ').slice(0, 40);
+  if (cleanName.length < 2) {
+    throw new Error('Category name must be at least 2 characters.');
+  }
+  if (existingCategories.some((c) => c.name.toLowerCase() === cleanName.toLowerCase())) {
+    throw new Error(`Category "${cleanName}" already exists.`);
+  }
+
+  let baseSlug = cleanName
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .trim()
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 34);
+  if (baseSlug.length < 2) {
+    baseSlug = `section-${Math.random().toString(36).slice(2, 6)}`;
+  }
+
+  let slug = baseSlug;
+  let suffix = 2;
+  const takenSlugs = new Set(existingCategories.map((c) => c.slug));
+  while (takenSlugs.has(slug)) {
+    slug = `${baseSlug.slice(0, 35)}-${suffix}`;
+    suffix += 1;
+  }
+
+  const nextOrder =
+    existingCategories.reduce((max, c) => Math.max(max, c.sort_order), 0) + 1;
+
+  try {
+    await setDoc(doc(db, 'categories', slug), {
+      id: slug,
+      name: cleanName,
+      slug,
+      sort_order: Math.min(100, nextOrder),
+      updated_at: serverTimestamp(),
+    });
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      action: 'create_category',
+      target_type: 'category',
+      target_id: slug,
+      result: 'success',
+    });
+    return await fetchCategories();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `categories/${slug}`);
+  }
+}
+
+export async function adminDeleteCategory(
+  categoryId: string,
+  existingCategories: Category[],
+  adminUser: UserProfile
+): Promise<Category[]> {
+  if (existingCategories.length <= 1) {
+    throw new Error('At least one category must remain.');
+  }
+
+  // Verify zero articles (active or trashed) use this category
+  const artSnap = await getDocs(
+    query(collection(db, 'articles'), where('category_id', '==', categoryId), limit(1))
+  );
+  if (!artSnap.empty) {
+    throw new Error(
+      'Cannot delete this category because articles exist in it. Move or permanently delete those articles first.'
+    );
+  }
+
+  try {
+    await deleteDoc(doc(db, 'categories', categoryId));
+
+    const remaining = existingCategories
+      .filter((c) => c.id !== categoryId)
+      .sort((a, b) => a.sort_order - b.sort_order);
+
+    if (remaining.length > 0) {
+      const batch = writeBatch(db);
+      remaining.forEach((cat, idx) => {
+        batch.update(doc(db, 'categories', cat.id), {
+          sort_order: idx + 1,
+          updated_at: serverTimestamp(),
+        });
+      });
+      await batch.commit();
+    }
+
+    await writeAuditEvent({
+      actor_id: adminUser.id,
+      action: 'delete_category',
+      target_type: 'category',
+      target_id: categoryId,
+      result: 'success',
+    });
+    return await fetchCategories();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `categories/${categoryId}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public Analytics Recording & Dashboard Aggregation
+// ---------------------------------------------------------------------------
+
+const VISITOR_CONSENT_KEY = 'rwandain_analytics_consent';
+const VISITOR_ID_KEY = 'rwandain_visitor_key';
+const VISITOR_FIRST_DAY_KEY = 'rwandain_visitor_first_day';
+
+export function getAnalyticsConsent(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.localStorage.getItem(VISITOR_CONSENT_KEY) === 'granted';
+}
+
+export function setAnalyticsConsent(granted: boolean): void {
+  if (typeof window === 'undefined') return;
+  if (granted) {
+    window.localStorage.setItem(VISITOR_CONSENT_KEY, 'granted');
+  } else {
+    window.localStorage.setItem(VISITOR_CONSENT_KEY, 'denied');
+    window.localStorage.removeItem(VISITOR_ID_KEY);
+    window.localStorage.removeItem(VISITOR_FIRST_DAY_KEY);
+  }
+}
+
+export async function recordPublicPageView(
+  pageType: 'home' | 'category' | 'search' | 'article_detail',
+  articleId?: string,
+  articleTitle?: string
+): Promise<void> {
+  try {
+    const todayKey = getKigaliDateKey();
+    const eventId = makeId('pv');
+    const consent = getAnalyticsConsent();
+
+    let visitorKey: string | null = null;
+    let visitorKind: 'new' | 'returning' | 'unknown' = 'unknown';
+
+    if (consent && typeof window !== 'undefined') {
+      let existingKey = window.localStorage.getItem(VISITOR_ID_KEY);
+      const firstDay = window.localStorage.getItem(VISITOR_FIRST_DAY_KEY);
+      if (!existingKey) {
+        existingKey = makeId('vis');
+        window.localStorage.setItem(VISITOR_ID_KEY, existingKey);
+        window.localStorage.setItem(VISITOR_FIRST_DAY_KEY, todayKey);
+        visitorKind = 'new';
+      } else {
+        visitorKind = firstDay === todayKey ? 'new' : 'returning';
+      }
+      visitorKey = existingKey;
+    }
+
+    await setDoc(doc(db, 'analytics_events', eventId), {
+      event_id: eventId,
+      event_type: 'page_view',
+      occurred_at: serverTimestamp(),
+      date_key: todayKey,
+      page_type: pageType,
+      article_id: articleId ? articleId.slice(0, 128) : null,
+      article_title: articleTitle ? articleTitle.slice(0, 200) : null,
+      visitor_key: visitorKey,
+      visitor_kind: visitorKind,
+      device_type: detectDeviceType(),
+    });
+  } catch {
+    // Analytics errors never block public reading
+  }
+}
+
+export async function fetchAdminAnalytics(): Promise<AnalyticsSummary> {
+  const days: { date: string; label: string; views: number }[] = [];
+  const now = new Date();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now.getTime() - i * 86400000);
+    const key = getKigaliDateKey(d);
+    const weekday = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Africa/Kigali',
+      weekday: 'narrow',
+    }).format(d);
+    days.push({ date: key, label: weekday, views: 0 });
+  }
+
+  const oldestDate = days[0].date;
+
+  try {
+    const q = query(
+      collection(db, 'analytics_events'),
+      where('date_key', '>=', oldestDate),
+      orderBy('date_key', 'asc')
+    );
+    const snap = await getDocs(q);
+
+    const dayIndex = new Map(days.map((d, idx) => [d.date, idx]));
+    const articleCounts = new Map<string, { title: string; views: number }>();
+    const newVisitors = new Set<string>();
+    const returningVisitors = new Set<string>();
+    let unknownCount = 0;
+    const devices = { mobile: 0, desktop: 0, tablet: 0, unknown: 0 };
+
+    for (const docSnap of snap.docs) {
+      const ev = docSnap.data();
+      const dk = String(ev.date_key || '');
+      const idx = dayIndex.get(dk);
+      if (idx !== undefined) {
+        days[idx].views += 1;
+      }
+
+      if (ev.page_type === 'article_detail' && ev.article_id) {
+        const aid = String(ev.article_id);
+        const cur = articleCounts.get(aid) || {
+          title: String(ev.article_title || aid),
+          views: 0,
+        };
+        cur.views += 1;
+        articleCounts.set(aid, cur);
+      }
+
+      const vKind = String(ev.visitor_kind || 'unknown');
+      const vKey = ev.visitor_key ? String(ev.visitor_key) : docSnap.id;
+      if (vKind === 'new') newVisitors.add(vKey);
+      else if (vKind === 'returning') returningVisitors.add(vKey);
+      else unknownCount += 1;
+
+      const dev = String(ev.device_type || 'unknown');
+      if (dev === 'mobile') devices.mobile += 1;
+      else if (dev === 'desktop') devices.desktop += 1;
+      else if (dev === 'tablet') devices.tablet += 1;
+      else devices.unknown += 1;
+    }
+
+    const articleViews = Array.from(articleCounts.entries())
+      .map(([article_id, info]) => ({ article_id, title: info.title, views: info.views }))
+      .sort((a, b) => b.views - a.views)
+      .slice(0, 6);
+
+    return {
+      totalDailyPV: snap.size,
+      dailySeries: days,
+      articleViews,
+      visitorBreakdown: {
+        newCount: newVisitors.size,
+        returningCount: returningVisitors.size,
+        unknownCount,
+        consentEnabled: newVisitors.size + returningVisitors.size > 0,
+      },
+      deviceBreakdown: devices,
+      lastUpdated: new Date().toISOString(),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'analytics_events');
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Rwanda in",
+  "description": "Mobile-first English online newspaper covering Common, Sports, Life, Culture, and People across Rwanda.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
