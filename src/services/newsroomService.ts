@@ -46,11 +46,37 @@ import {
   utf8ByteLength,
 } from '../utils/formatting';
 
-export const BOOTSTRAP_ADMIN_EMAILS = ['wowhapjs@gmail.com', 'wowhapjs2@gmail.com'];
+export const BOOTSTRAP_ADMIN_EMAILS = [
+  'wowhapjs@gmail.com',
+  'wowhapjs2@gmail.com',
+  'wowhapjs3@gmail.com',
+];
 
 export function isBootstrapAdminEmail(email?: string | null): boolean {
   if (!email) return false;
   return BOOTSTRAP_ADMIN_EMAILS.includes(email.trim().toLowerCase());
+}
+
+export function logArticleFlow(
+  stage: string,
+  details: Record<string, unknown> = {},
+  level: 'info' | 'warn' | 'error' = 'info'
+): void {
+  const payload = {
+    ts: new Date().toISOString(),
+    stage,
+    authUid: auth.currentUser?.uid ?? null,
+    authEmail: auth.currentUser?.email ?? null,
+    emailVerified: auth.currentUser?.emailVerified ?? null,
+    ...details,
+  };
+  if (level === 'error') {
+    console.error(`[RwandaIn:ArticleFlow] ${stage}`, payload);
+  } else if (level === 'warn') {
+    console.warn(`[RwandaIn:ArticleFlow] ${stage}`, payload);
+  } else {
+    console.info(`[RwandaIn:ArticleFlow] ${stage}`, payload);
+  }
 }
 
 function toIsoString(val: unknown): string | null {
@@ -899,16 +925,135 @@ function getSafeRowAndContentVersions(rawData: Record<string, unknown>): {
   return { hasValidRowVer, rawRowVer, rawContentVer };
 }
 
+interface ArticlePayloadValidationResult {
+  passed: boolean;
+  failures: string[];
+  checks: Record<string, unknown>;
+}
+
+function validateArticlePayloadForRules(params: {
+  mode: 'draft' | 'submit';
+  actorUid: string;
+  author: UserProfile;
+  categoryId: string;
+  headline: string;
+  subtitle: string | null;
+  storedBody: string;
+  authorNameSnapshot: string;
+  featuredImageUrl: string | null;
+  caption: string | null;
+  credit: string | null;
+  alt: string | null;
+  keywords: string[];
+}): ArticlePayloadValidationResult {
+  const failures: string[] = [];
+  const headlineChars = params.headline.length;
+  const bodyChars = params.storedBody.length;
+  const headlineBytes = utf8ByteLength(params.headline);
+  const subtitleBytes = params.subtitle ? utf8ByteLength(params.subtitle) : 0;
+  const bodyBytes = utf8ByteLength(params.storedBody);
+  const authorSnapBytes = utf8ByteLength(params.authorNameSnapshot);
+  const coverBytes = params.featuredImageUrl ? utf8ByteLength(params.featuredImageUrl) : 0;
+  const captionBytes = params.caption ? utf8ByteLength(params.caption) : 0;
+  const creditBytes = params.credit ? utf8ByteLength(params.credit) : 0;
+  const altBytes = params.alt ? utf8ByteLength(params.alt) : 0;
+
+  const fbUser = auth.currentUser;
+  const authReady = Boolean(fbUser && fbUser.uid === params.actorUid);
+  const emailVerified = Boolean(fbUser?.emailVerified);
+  const isStaff = params.author.role === 'reporter' || params.author.role === 'admin';
+  const isActive = params.author.is_active !== false;
+  const isBootstrapAdmin = isBootstrapAdminEmail(fbUser?.email || params.author.email);
+  const validCategory =
+    typeof params.categoryId === 'string' &&
+    params.categoryId.length >= 2 &&
+    params.categoryId.length <= 40 &&
+    /^[a-z0-9][a-z0-9-]*$/.test(params.categoryId);
+
+  if (!fbUser) failures.push('Firebase Auth currentUser is null.');
+  if (fbUser && !fbUser.emailVerified) failures.push('Firebase Auth emailVerified is false.');
+  if (!isStaff) failures.push(`User role "${params.author.role}" is not reporter or admin.`);
+  if (!isActive) failures.push('User account is_active is false.');
+  if (!validCategory) failures.push(`Invalid category_id "${params.categoryId}".`);
+  if (headlineBytes > 600) failures.push(`Headline exceeds 600 bytes (${headlineBytes}).`);
+  if (params.mode === 'submit' && headlineChars < 3) {
+    failures.push(`Headline must be at least 3 characters on submit (${headlineChars}).`);
+  }
+  if (subtitleBytes > 1200) failures.push(`Subtitle exceeds 1200 bytes (${subtitleBytes}).`);
+  if (bodyBytes > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
+    failures.push(`Body exceeds max storage size (${bodyBytes} > ${MAX_ARTICLE_BODY_STORAGE_LENGTH}).`);
+  }
+  if (params.mode === 'submit' && (bodyChars < 10 || bodyBytes < 10)) {
+    failures.push(`Body must be at least 10 characters on submit (${bodyChars} chars).`);
+  }
+  if (authorSnapBytes < 1 || authorSnapBytes > 240) {
+    failures.push(`author_name_snapshot out of range (${authorSnapBytes}).`);
+  }
+  if (coverBytes > 400000) failures.push(`featured_image_url exceeds 400000 bytes (${coverBytes}).`);
+  if (captionBytes > 720) failures.push(`featured_image_caption exceeds 720 bytes (${captionBytes}).`);
+  if (creditBytes > 360) failures.push(`featured_image_credit exceeds 360 bytes (${creditBytes}).`);
+  if (altBytes > 720) failures.push(`featured_image_alt exceeds 720 bytes (${altBytes}).`);
+  if (params.keywords.length > 20) failures.push(`Too many keywords (${params.keywords.length}).`);
+  if (params.keywords.some((k) => utf8ByteLength(k) > 120 || utf8ByteLength(k) < 1)) {
+    failures.push('One or more keywords violate 1..120 byte limit.');
+  }
+
+  const checks: Record<string, unknown> = {
+    mode: params.mode,
+    actorUid: params.actorUid,
+    authReady,
+    emailVerified,
+    userRole: params.author.role,
+    userIsActive: isActive,
+    isBootstrapAdmin,
+    categoryId: params.categoryId,
+    validCategory,
+    headlineChars,
+    headlineBytes,
+    subtitleBytes,
+    bodyChars,
+    bodyBytes,
+    authorSnapBytes,
+    coverBytes,
+    captionBytes,
+    creditBytes,
+    altBytes,
+    keywordsCount: params.keywords.length,
+    firstKeywordBytes: params.keywords[0] ? utf8ByteLength(params.keywords[0]) : 0,
+  };
+
+  logArticleFlow(
+    `${params.mode}.preflight_validation`,
+    { passed: failures.length === 0, failures, checks },
+    failures.length === 0 ? 'info' : 'error'
+  );
+
+  return { passed: failures.length === 0, failures, checks };
+}
+
 export async function saveReporterDraft(input: SaveArticleInput): Promise<Article> {
   const actorUid = auth.currentUser?.uid || input.author.id;
+  logArticleFlow('save_draft.start', {
+    articleId: input.articleId,
+    draftArticleId: input.draftArticleId,
+    expectedRowVersion: input.expectedRowVersion ?? null,
+    authorId: input.author.id,
+    authorRole: input.author.role,
+    actorUid,
+    categoryId: input.category_id,
+    knownMediaAssetsCount: input.knownMediaAssets?.length ?? 0,
+  });
+
   const storedBody = dehydrateMediaUrlsForStorage(input.body, input.knownMediaAssets);
   if (utf8ByteLength(storedBody) > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
-    throw new Error(
-      `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} bytes). Attach large photos through the Media Drawer instead of pasting raw text formatting.`
-    );
+    const errMsg = `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} bytes). Attach large photos through the Media Drawer instead of pasting raw text formatting.`;
+    logArticleFlow('save_draft.validation_error', { reason: errMsg, bodyBytes: utf8ByteLength(storedBody) }, 'error');
+    throw new Error(errMsg);
   }
   if (input.featured_image_url && utf8ByteLength(input.featured_image_url) > 400000) {
-    throw new Error('Cover image exceeds maximum size limit (400KB). Please choose a smaller photo.');
+    const errMsg = 'Cover image exceeds maximum size limit (400KB). Please choose a smaller photo.';
+    logArticleFlow('save_draft.validation_error', { reason: errMsg, coverBytes: utf8ByteLength(input.featured_image_url) }, 'error');
+    throw new Error(errMsg);
   }
 
   const safeHeadline = truncateUtf8(input.headline.trim(), 580);
@@ -932,6 +1077,26 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
     )
   ).slice(0, 20);
 
+  const preflight = validateArticlePayloadForRules({
+    mode: 'draft',
+    actorUid,
+    author: input.author,
+    categoryId: input.category_id,
+    headline: safeHeadline,
+    subtitle: safeSubtitle,
+    storedBody,
+    authorNameSnapshot: safeAuthorSnap,
+    featuredImageUrl: input.featured_image_url || null,
+    caption: safeCaption,
+    credit: safeCredit,
+    alt: safeAlt,
+    keywords: uniqueKeywords,
+  });
+
+  if (!preflight.passed) {
+    throw new Error(`Validation failed before save: ${preflight.failures.join(' ')}`);
+  }
+
   // Resolve target doc ID: if articleId is not yet recorded locally, verify whether draftArticleId
   // already exists in Firestore (e.g. from a prior partial save or restored local draft).
   let resolvedExistingId: string | null = input.articleId;
@@ -939,6 +1104,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
 
   if (!resolvedExistingId) {
     try {
+      logArticleFlow('save_draft.probe_existing', { probeDocId: newId });
       const probeSnap = await getDocFromServer(doc(db, 'articles', newId));
       if (probeSnap.exists()) {
         const probeData = probeSnap.data() as Record<string, unknown>;
@@ -950,14 +1116,31 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
             probeArticle.status === 'draft' ||
             probeArticle.status === 'revision_required' ||
             probeArticle.status === 'unpublished');
+        logArticleFlow('save_draft.probe_result', {
+          probeDocId: newId,
+          exists: true,
+          probeAuthorId: probeArticle.author_id,
+          probeStatus: probeArticle.status,
+          probeIsDeleted: Boolean(probeArticle.is_deleted),
+          canUpdateExisting,
+        });
         if (canUpdateExisting) {
           resolvedExistingId = probeSnap.id;
         } else {
           newId = makeId('art');
         }
+      } else {
+        logArticleFlow('save_draft.probe_result', { probeDocId: newId, exists: false });
       }
-    } catch {
-      // If probe fails (e.g. permission denied reading another author's doc), allocate a fresh ID
+    } catch (probeErr) {
+      logArticleFlow(
+        'save_draft.probe_fallback',
+        {
+          probeDocId: newId,
+          reason: probeErr instanceof Error ? probeErr.message : String(probeErr),
+        },
+        'warn'
+      );
       newId = makeId('art');
     }
   }
@@ -965,36 +1148,51 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
   if (!resolvedExistingId) {
     const slug = createSlug(safeHeadline || 'draft-story', newId.slice(-6));
     const articleRef = doc(db, 'articles', newId);
+    const createPayload = {
+      id: newId,
+      author_id: actorUid,
+      category_id: input.category_id,
+      slug,
+      headline: safeHeadline,
+      subtitle: safeSubtitle,
+      body: storedBody,
+      author_name_snapshot: safeAuthorSnap,
+      status: 'draft',
+      priority: 'normal',
+      headline_promoted_at: null,
+      content_version: 1,
+      row_version: 1,
+      last_reviewed_version: 0,
+      revision_note: null,
+      featured_image_url: input.featured_image_url || null,
+      featured_image_caption: safeCaption,
+      featured_image_credit: safeCredit,
+      featured_image_alt: safeAlt,
+      keywords: uniqueKeywords,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+      submitted_at: null,
+      published_at: null,
+    };
+
+    logArticleFlow('save_draft.create_attempt', {
+      path: `articles/${newId}`,
+      slug,
+      slugLength: slug.length,
+      slugValid: isValidStoredSlug(slug),
+      payloadKeys: Object.keys(createPayload),
+      preflightChecks: preflight.checks,
+    });
 
     try {
-      await setDoc(articleRef, {
-        id: newId,
-        author_id: actorUid,
-        category_id: input.category_id,
-        slug,
-        headline: safeHeadline,
-        subtitle: safeSubtitle,
-        body: storedBody,
-        author_name_snapshot: safeAuthorSnap,
-        status: 'draft',
-        priority: 'normal',
-        headline_promoted_at: null,
-        content_version: 1,
-        row_version: 1,
-        last_reviewed_version: 0,
-        revision_note: null,
-        featured_image_url: input.featured_image_url || null,
-        featured_image_caption: safeCaption,
-        featured_image_credit: safeCredit,
-        featured_image_alt: safeAlt,
-        keywords: uniqueKeywords,
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-        submitted_at: null,
-        published_at: null,
-      });
-
+      await setDoc(articleRef, createPayload);
       const created = await getDocFromServer(articleRef);
+      logArticleFlow('save_draft.create_success', {
+        articleId: created.id,
+        status: created.data()?.status,
+        row_version: created.data()?.row_version,
+        content_version: created.data()?.content_version,
+      });
       await writeAuditEvent({
         actor_id: actorUid,
         article_id: newId,
@@ -1008,21 +1206,68 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
       });
       return mapArticleDoc(created.id, created.data() as Record<string, unknown>);
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `articles/${newId}`);
+      logArticleFlow(
+        'save_draft.create_failed',
+        {
+          path: `articles/${newId}`,
+          error: err instanceof Error ? err.message : String(err),
+          preflightChecks: preflight.checks,
+        },
+        'error'
+      );
+      handleFirestoreError(err, OperationType.CREATE, `articles/${newId}`, {
+        failedStep: 'saveReporterDraft.create',
+        ruleHint: 'Verify user is an active reporter or admin with verified Google email.',
+        preflightChecks: preflight.checks,
+      });
     }
   }
 
   const articleRef = doc(db, 'articles', resolvedExistingId);
   let wasPublished = false;
+  let currentStep = 'tx.start';
+  let debugTxSnapshot: Record<string, unknown> = {};
+  let debugUpdateMeta: Record<string, unknown> = {};
+
   try {
     await runTransaction(db, async (tx) => {
+      currentStep = 'tx.get';
       const snap = await tx.get(articleRef);
-      if (!snap.exists()) throw new Error('Article not found.');
+      if (!snap.exists()) {
+        logArticleFlow('save_draft.tx_missing', { articleId: resolvedExistingId }, 'error');
+        throw new Error('Article not found.');
+      }
+
       const rawData = snap.data() as Record<string, unknown>;
       const existing = mapArticleDoc(snap.id, rawData);
       const isOwner = existing.author_id === actorUid;
       const isAdminEditor = input.author.role === 'admin';
+      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
 
+      debugTxSnapshot = {
+        articleId: existing.id,
+        serverAuthorId: existing.author_id,
+        actorUid,
+        isOwner,
+        isAdminEditor,
+        isBootstrapAdmin: isBootstrapAdminEmail(auth.currentUser?.email || input.author.email),
+        serverStatus: existing.status,
+        serverPriority: existing.priority,
+        serverIsDeleted: Boolean(existing.is_deleted),
+        serverRowVersion: rawData.row_version ?? null,
+        serverContentVersion: rawData.content_version ?? null,
+        expectedRowVersion: input.expectedRowVersion ?? null,
+        hasValidRowVer,
+        hasCreatedAt: Boolean(rawData.created_at),
+        hasAuthorSnap: typeof rawData.author_name_snapshot === 'string' && rawData.author_name_snapshot.length >= 1 && rawData.author_name_snapshot.length <= 240,
+        hasPublishedAt: Boolean(rawData.published_at),
+        hasSubmittedAt: Boolean(rawData.submitted_at),
+        serverKeys: Object.keys(rawData),
+      };
+
+      logArticleFlow('save_draft.tx_snapshot', debugTxSnapshot);
+
+      currentStep = 'tx.ownership_status_check';
       if (!isOwner && !isAdminEditor) {
         throw new Error('Access denied.');
       }
@@ -1037,7 +1282,8 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
       if (existing.is_deleted) {
         throw new Error('Restore article from Trash before editing.');
       }
-      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+
+      currentStep = 'tx.row_version_check';
       if (
         input.articleId &&
         input.expectedRowVersion &&
@@ -1053,7 +1299,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
           ? existing.slug
           : createSlug(safeHeadline || existing.headline, existing.id.slice(-6));
 
-      tx.update(articleRef, {
+      const updateFields = {
         category_id: input.category_id,
         slug: candidateSlug,
         headline: safeHeadline,
@@ -1067,18 +1313,90 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
         content_version: rawContentVer + 1,
         row_version: Math.max(1, rawRowVer + 1),
         updated_at: serverTimestamp(),
+      };
+
+      const expectedRuleBranch = isAdminEditor
+        ? 'Action 3 (Admin direct edit)'
+        : 'Action 1 (Owner draft/revision/unpublished edit)';
+
+      debugUpdateMeta = {
+        expectedRuleBranch,
+        categoryId: input.category_id,
+        candidateSlug,
+        slugValid: isValidStoredSlug(candidateSlug),
+        nextContentVersion: updateFields.content_version,
+        nextRowVersion: updateFields.row_version,
+        headlineBytes: utf8ByteLength(safeHeadline),
+        bodyBytes: utf8ByteLength(storedBody),
+        coverBytes: updateFields.featured_image_url
+          ? utf8ByteLength(updateFields.featured_image_url)
+          : 0,
+        keywordsCount: uniqueKeywords.length,
+        affectedKeys: Object.keys(updateFields),
+      };
+
+      logArticleFlow('save_draft.tx_update_attempt', {
+        ...debugUpdateMeta,
+        ...debugTxSnapshot,
       });
+
+      currentStep = 'tx.update';
+      tx.update(articleRef, updateFields);
+    });
+
+    logArticleFlow('save_draft.tx_commit_success', {
+      articleId: resolvedExistingId,
+      wasPublished,
+      ...debugUpdateMeta,
     });
 
     if (wasPublished) {
+      currentStep = 'sync_media_publish_state';
       await setArticleMediaPublishState(resolvedExistingId, true);
     }
 
+    currentStep = 'getDocFromServer_after_save';
     const refreshed = await getDocFromServer(articleRef);
-    return mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    const mapped = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
+    logArticleFlow('save_draft.complete', {
+      articleId: mapped.id,
+      status: mapped.status,
+      row_version: mapped.row_version,
+      content_version: mapped.content_version,
+    });
+    return mapped;
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
-    handleFirestoreError(err, OperationType.UPDATE, `articles/${resolvedExistingId}`);
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) {
+      logArticleFlow('save_draft.conflict', { currentStep, ...debugTxSnapshot }, 'warn');
+      throw err;
+    }
+    const ruleHint =
+      debugTxSnapshot.isOwner === false && debugTxSnapshot.isAdminEditor === false
+        ? 'Actor UID does not match article author_id and role is not admin.'
+        : !isBootstrapAdminEmail(auth.currentUser?.email) &&
+            input.author.role !== 'admin' &&
+            input.author.role !== 'reporter'
+          ? `Role "${input.author.role}" lacks staff writer permission.`
+          : `Check Firestore rules for ${String(debugUpdateMeta.expectedRuleBranch || 'article update')}.`;
+    logArticleFlow(
+      'save_draft.failed',
+      {
+        failedStep: currentStep,
+        error: err instanceof Error ? err.message : String(err),
+        ruleHint,
+        updateMeta: debugUpdateMeta,
+        txSnapshot: debugTxSnapshot,
+        preflightChecks: preflight.checks,
+      },
+      'error'
+    );
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${resolvedExistingId}`, {
+      failedStep: `saveReporterDraft.${currentStep}`,
+      ruleHint,
+      updateMeta: debugUpdateMeta,
+      txSnapshot: debugTxSnapshot,
+      preflightChecks: preflight.checks,
+    });
   }
 }
 
@@ -1087,21 +1405,39 @@ export async function submitReporterArticle(
   requestKey: string
 ): Promise<Article> {
   const actorUid = auth.currentUser?.uid || input.author.id;
+  logArticleFlow('submit.start', {
+    requestKey,
+    articleId: input.articleId,
+    draftArticleId: input.draftArticleId,
+    expectedRowVersion: input.expectedRowVersion ?? null,
+    authorId: input.author.id,
+    authorRole: input.author.role,
+    actorUid,
+    categoryId: input.category_id,
+    knownMediaAssetsCount: input.knownMediaAssets?.length ?? 0,
+  });
+
   const storedBody = dehydrateMediaUrlsForStorage(input.body, input.knownMediaAssets);
   const safeHeadline = truncateUtf8(input.headline.trim(), 580);
   if (safeHeadline.length < 3) {
-    throw new Error('Headline must be at least 3 characters.');
+    const errMsg = 'Headline must be at least 3 characters.';
+    logArticleFlow('submit.validation_error', { reason: errMsg, headlineLength: safeHeadline.length }, 'error');
+    throw new Error(errMsg);
   }
-  if (utf8ByteLength(storedBody) < 10) {
-    throw new Error('Article body is too short.');
+  if (storedBody.length < 10 || utf8ByteLength(storedBody) < 10) {
+    const errMsg = 'Article body is too short.';
+    logArticleFlow('submit.validation_error', { reason: errMsg, bodyChars: storedBody.length, bodyBytes: utf8ByteLength(storedBody) }, 'error');
+    throw new Error(errMsg);
   }
   if (utf8ByteLength(storedBody) > MAX_ARTICLE_BODY_STORAGE_LENGTH) {
-    throw new Error(
-      `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} bytes). Attach large photos through the Media Drawer instead of pasting raw text formatting.`
-    );
+    const errMsg = `Article body exceeds maximum storage size (${MAX_ARTICLE_BODY_STORAGE_LENGTH.toLocaleString()} bytes). Attach large photos through the Media Drawer instead of pasting raw text formatting.`;
+    logArticleFlow('submit.validation_error', { reason: errMsg, bodyBytes: utf8ByteLength(storedBody) }, 'error');
+    throw new Error(errMsg);
   }
   if (input.featured_image_url && utf8ByteLength(input.featured_image_url) > 400000) {
-    throw new Error('Cover image exceeds maximum size limit (400KB). Please choose a smaller photo.');
+    const errMsg = 'Cover image exceeds maximum size limit (400KB). Please choose a smaller photo.';
+    logArticleFlow('submit.validation_error', { reason: errMsg, coverBytes: utf8ByteLength(input.featured_image_url) }, 'error');
+    throw new Error(errMsg);
   }
 
   const safeSubtitle = input.subtitle.trim() ? truncateUtf8(input.subtitle.trim(), 1100) : null;
@@ -1123,27 +1459,65 @@ export async function submitReporterArticle(
     )
   ).slice(0, 20);
 
+  const preflight = validateArticlePayloadForRules({
+    mode: 'submit',
+    actorUid,
+    author: input.author,
+    categoryId: input.category_id,
+    headline: safeHeadline,
+    subtitle: safeSubtitle,
+    storedBody,
+    authorNameSnapshot: safeAuthorSnap,
+    featuredImageUrl: input.featured_image_url || null,
+    caption: safeCaption,
+    credit: safeCredit,
+    alt: safeAlt,
+    keywords: uniqueKeywords,
+  });
+
+  if (!preflight.passed) {
+    throw new Error(`Validation failed before submit: ${preflight.failures.join(' ')}`);
+  }
+
   let targetExistingId: string | null = input.articleId;
   let newId = input.draftArticleId || makeId('art');
 
   if (!targetExistingId) {
     try {
+      logArticleFlow('submit.probe_existing', { probeDocId: newId });
       const probeSnap = await getDocFromServer(doc(db, 'articles', newId));
       if (probeSnap.exists()) {
         const probeArticle = mapArticleDoc(probeSnap.id, probeSnap.data() as Record<string, unknown>);
-        if (
+        const canSubmitExisting =
           !probeArticle.is_deleted &&
           (probeArticle.author_id === actorUid || input.author.role === 'admin') &&
           (probeArticle.status === 'draft' ||
             probeArticle.status === 'revision_required' ||
-            probeArticle.status === 'unpublished')
-        ) {
+            probeArticle.status === 'unpublished');
+        logArticleFlow('submit.probe_result', {
+          probeDocId: newId,
+          exists: true,
+          probeAuthorId: probeArticle.author_id,
+          probeStatus: probeArticle.status,
+          canSubmitExisting,
+        });
+        if (canSubmitExisting) {
           targetExistingId = probeSnap.id;
         } else {
           newId = makeId('art');
         }
+      } else {
+        logArticleFlow('submit.probe_result', { probeDocId: newId, exists: false });
       }
-    } catch {
+    } catch (probeErr) {
+      logArticleFlow(
+        'submit.probe_fallback',
+        {
+          probeDocId: newId,
+          reason: probeErr instanceof Error ? probeErr.message : String(probeErr),
+        },
+        'warn'
+      );
       newId = makeId('art');
     }
   }
@@ -1152,36 +1526,52 @@ export async function submitReporterArticle(
   if (!targetExistingId) {
     const slug = createSlug(safeHeadline, newId.slice(-6));
     const articleRef = doc(db, 'articles', newId);
+    const createPayload = {
+      id: newId,
+      author_id: actorUid,
+      category_id: input.category_id,
+      slug,
+      headline: safeHeadline,
+      subtitle: safeSubtitle,
+      body: storedBody,
+      author_name_snapshot: safeAuthorSnap,
+      status: 'pending_review',
+      priority: 'normal',
+      headline_promoted_at: null,
+      content_version: 1,
+      row_version: 1,
+      last_reviewed_version: 0,
+      revision_note: null,
+      featured_image_url: input.featured_image_url || null,
+      featured_image_caption: safeCaption,
+      featured_image_credit: safeCredit,
+      featured_image_alt: safeAlt,
+      keywords: uniqueKeywords,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+      submitted_at: serverTimestamp(),
+      published_at: null,
+    };
+
+    logArticleFlow('submit.create_attempt', {
+      path: `articles/${newId}`,
+      slug,
+      slugValid: isValidStoredSlug(slug),
+      payloadKeys: Object.keys(createPayload),
+      preflightChecks: preflight.checks,
+    });
+
     try {
-      await setDoc(articleRef, {
-        id: newId,
-        author_id: actorUid,
-        category_id: input.category_id,
-        slug,
-        headline: safeHeadline,
-        subtitle: safeSubtitle,
-        body: storedBody,
-        author_name_snapshot: safeAuthorSnap,
-        status: 'pending_review',
-        priority: 'normal',
-        headline_promoted_at: null,
-        content_version: 1,
-        row_version: 1,
-        last_reviewed_version: 0,
-        revision_note: null,
-        featured_image_url: input.featured_image_url || null,
-        featured_image_caption: safeCaption,
-        featured_image_credit: safeCredit,
-        featured_image_alt: safeAlt,
-        keywords: uniqueKeywords,
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-        submitted_at: serverTimestamp(),
-        published_at: null,
-      });
+      await setDoc(articleRef, createPayload);
 
       const createdSnap = await getDocFromServer(articleRef);
       const created = mapArticleDoc(createdSnap.id, createdSnap.data() as Record<string, unknown>);
+      logArticleFlow('submit.create_success', {
+        articleId: created.id,
+        status: created.status,
+        row_version: created.row_version,
+        content_version: created.content_version,
+      });
       await writeAuditEvent({
         actor_id: actorUid,
         article_id: created.id,
@@ -1196,20 +1586,68 @@ export async function submitReporterArticle(
       });
       return created;
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `articles/${newId}`);
+      logArticleFlow(
+        'submit.create_failed',
+        {
+          path: `articles/${newId}`,
+          error: err instanceof Error ? err.message : String(err),
+          preflightChecks: preflight.checks,
+        },
+        'error'
+      );
+      handleFirestoreError(err, OperationType.CREATE, `articles/${newId}`, {
+        failedStep: 'submitReporterArticle.create',
+        ruleHint: 'Verify user is an active reporter or admin with verified Google email.',
+        preflightChecks: preflight.checks,
+      });
     }
   }
 
   const articleRef = doc(db, 'articles', targetExistingId);
   let oldStatus: ArticleStatus = 'draft';
+  let currentStep = 'tx.start';
+  let debugTxSnapshot: Record<string, unknown> = {};
+  let debugUpdateMeta: Record<string, unknown> = {};
+
   try {
     await runTransaction(db, async (tx) => {
+      currentStep = 'tx.get';
       const snap = await tx.get(articleRef);
-      if (!snap.exists()) throw new Error('Article not found.');
+      if (!snap.exists()) {
+        logArticleFlow('submit.tx_missing', { articleId: targetExistingId }, 'error');
+        throw new Error('Article not found.');
+      }
       const rawData = snap.data() as Record<string, unknown>;
       const existing = mapArticleDoc(snap.id, rawData);
       oldStatus = existing.status;
-      if (existing.author_id !== actorUid && input.author.role !== 'admin') {
+      const isOwner = existing.author_id === actorUid;
+      const isAdminEditor = input.author.role === 'admin';
+      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+
+      debugTxSnapshot = {
+        articleId: existing.id,
+        serverAuthorId: existing.author_id,
+        actorUid,
+        isOwner,
+        isAdminEditor,
+        isBootstrapAdmin: isBootstrapAdminEmail(auth.currentUser?.email || input.author.email),
+        serverStatus: existing.status,
+        serverPriority: existing.priority,
+        serverIsDeleted: Boolean(existing.is_deleted),
+        serverRowVersion: rawData.row_version ?? null,
+        serverContentVersion: rawData.content_version ?? null,
+        expectedRowVersion: input.expectedRowVersion ?? null,
+        hasValidRowVer,
+        hasCreatedAt: Boolean(rawData.created_at),
+        hasAuthorSnap: typeof rawData.author_name_snapshot === 'string' && rawData.author_name_snapshot.length >= 1 && rawData.author_name_snapshot.length <= 240,
+        hasPublishedAt: Boolean(rawData.published_at),
+        serverKeys: Object.keys(rawData),
+      };
+
+      logArticleFlow('submit.tx_snapshot', debugTxSnapshot);
+
+      currentStep = 'tx.ownership_status_check';
+      if (!isOwner && !isAdminEditor) {
         throw new Error('Access denied.');
       }
       if (existing.is_deleted) {
@@ -1222,7 +1660,8 @@ export async function submitReporterArticle(
       ) {
         throw new Error('Only Draft, Revision Required, or Unpublished articles can be submitted.');
       }
-      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+
+      currentStep = 'tx.row_version_check';
       if (
         input.expectedRowVersion &&
         hasValidRowVer &&
@@ -1237,7 +1676,7 @@ export async function submitReporterArticle(
           ? existing.slug
           : createSlug(safeHeadline, existing.id.slice(-6));
 
-      tx.update(articleRef, {
+      const updateFields = {
         category_id: input.category_id,
         slug: nextSlug,
         headline: safeHeadline,
@@ -1254,9 +1693,42 @@ export async function submitReporterArticle(
         row_version: Math.max(1, rawRowVer + 1),
         submitted_at: serverTimestamp(),
         updated_at: serverTimestamp(),
+      };
+
+      debugUpdateMeta = {
+        expectedRuleBranch: 'Action 2 (Submit/Resubmit for Review)',
+        categoryId: input.category_id,
+        nextSlug,
+        slugValid: isValidStoredSlug(nextSlug),
+        nextContentVersion: updateFields.content_version,
+        nextRowVersion: updateFields.row_version,
+        headlineChars: safeHeadline.length,
+        headlineBytes: utf8ByteLength(safeHeadline),
+        bodyChars: storedBody.length,
+        bodyBytes: utf8ByteLength(storedBody),
+        coverBytes: updateFields.featured_image_url
+          ? utf8ByteLength(updateFields.featured_image_url)
+          : 0,
+        keywordsCount: uniqueKeywords.length,
+        affectedKeys: Object.keys(updateFields),
+      };
+
+      logArticleFlow('submit.tx_update_attempt', {
+        ...debugUpdateMeta,
+        ...debugTxSnapshot,
       });
+
+      currentStep = 'tx.update';
+      tx.update(articleRef, updateFields);
     });
 
+    logArticleFlow('submit.tx_commit_success', {
+      articleId: targetExistingId,
+      oldStatus,
+      ...debugUpdateMeta,
+    });
+
+    currentStep = 'getDocFromServer_after_submit';
     const refreshed = await getDocFromServer(articleRef);
     const updated = mapArticleDoc(refreshed.id, refreshed.data() as Record<string, unknown>);
     await writeAuditEvent({
@@ -1271,10 +1743,43 @@ export async function submitReporterArticle(
       content_version: updated.content_version,
       result: 'success',
     });
+    logArticleFlow('submit.complete', {
+      articleId: updated.id,
+      status: updated.status,
+      row_version: updated.row_version,
+      content_version: updated.content_version,
+    });
     return updated;
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('CONFLICT:')) throw err;
-    handleFirestoreError(err, OperationType.UPDATE, `articles/${targetExistingId}`);
+    if (err instanceof Error && err.message.startsWith('CONFLICT:')) {
+      logArticleFlow('submit.conflict', { currentStep, ...debugTxSnapshot }, 'warn');
+      throw err;
+    }
+    const ruleHint =
+      debugTxSnapshot.isOwner === false && debugTxSnapshot.isAdminEditor === false
+        ? 'Actor UID does not match article author_id and role is not admin.'
+        : debugTxSnapshot.hasPublishedAt
+          ? 'published_at must be null when submitting under Action 2.'
+          : 'Check Firestore rules Action 2 (Submit/Resubmit) requirements.';
+    logArticleFlow(
+      'submit.failed',
+      {
+        failedStep: currentStep,
+        error: err instanceof Error ? err.message : String(err),
+        ruleHint,
+        updateMeta: debugUpdateMeta,
+        txSnapshot: debugTxSnapshot,
+        preflightChecks: preflight.checks,
+      },
+      'error'
+    );
+    handleFirestoreError(err, OperationType.UPDATE, `articles/${targetExistingId}`, {
+      failedStep: `submitReporterArticle.${currentStep}`,
+      ruleHint,
+      updateMeta: debugUpdateMeta,
+      txSnapshot: debugTxSnapshot,
+      preflightChecks: preflight.checks,
+    });
   }
 }
 
@@ -1335,6 +1840,17 @@ export async function saveMediaAssetRecord(params: {
   const actorUid = auth.currentUser?.uid || params.uploaderId;
   const mediaId = makeId('med');
   const ref = doc(db, 'media_assets', mediaId);
+  const dataUrlBytes = utf8ByteLength(params.dataUrl);
+  logArticleFlow('media.upload_attempt', {
+    mediaId,
+    articleId: params.articleId,
+    actorUid,
+    mimeType: params.mimeType,
+    byteSize: params.byteSize,
+    dataUrlBytes,
+    width: params.width,
+    height: params.height,
+  });
   try {
     await setDoc(ref, {
       id: mediaId,
@@ -1360,9 +1876,24 @@ export async function saveMediaAssetRecord(params: {
       updated_at: serverTimestamp(),
     });
     const snap = await getDocFromServer(ref);
+    logArticleFlow('media.upload_success', { mediaId, articleId: params.articleId });
     return mapMediaDoc(snap.id, snap.data() as Record<string, unknown>);
   } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `media_assets/${mediaId}`);
+    logArticleFlow(
+      'media.upload_failed',
+      {
+        mediaId,
+        articleId: params.articleId,
+        dataUrlBytes,
+        error: err instanceof Error ? err.message : String(err),
+      },
+      'error'
+    );
+    handleFirestoreError(err, OperationType.CREATE, `media_assets/${mediaId}`, {
+      failedStep: 'saveMediaAssetRecord.create',
+      articleId: params.articleId,
+      dataUrlBytes,
+    });
   }
 }
 

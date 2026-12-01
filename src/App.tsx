@@ -35,6 +35,7 @@ import {
   fetchReviewedArticleVersions,
   fetchUserInvites,
   getAnalyticsConsent,
+  logArticleFlow,
   makeId,
   recordAdminReviewOpened,
   recordPublicPageView,
@@ -905,6 +906,16 @@ export default function App() {
   };
 
   const handleOpenEditArticle = async (article: Article) => {
+    logArticleFlow('editor.open_article_start', {
+      articleId: article.id,
+      snapshotAuthorId: article.author_id,
+      snapshotStatus: article.status,
+      snapshotRowVersion: article.row_version,
+      snapshotContentVersion: article.content_version,
+      currentUserId: currentUser?.id ?? null,
+      currentUserRole: currentUser?.role ?? null,
+    });
+
     let latest = article;
     let assets: MediaAsset[] = [];
     try {
@@ -914,13 +925,34 @@ export default function App() {
       ]);
       if (fresh) latest = fresh;
       assets = loadedAssets;
-    } catch {
-      // Use existing snapshot if offline
+      logArticleFlow('editor.open_article_fetched', {
+        articleId: latest.id,
+        freshLoaded: Boolean(fresh),
+        serverAuthorId: latest.author_id,
+        serverStatus: latest.status,
+        serverRowVersion: latest.row_version,
+        serverContentVersion: latest.content_version,
+        mediaAssetsCount: assets.length,
+      });
+    } catch (fetchErr) {
+      logArticleFlow(
+        'editor.open_article_fetch_fallback',
+        {
+          articleId: article.id,
+          error: fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
+        },
+        'warn'
+      );
     }
     const key = latest.id;
     setDrafts((prev) => {
       const existing = prev[key];
       if (existing && existing.dirty) {
+        logArticleFlow('editor.open_article_restore_dirty_local', {
+          articleId: key,
+          localRowVersion: existing.base_row_version,
+          serverRowVersion: latest.row_version,
+        });
         return {
           ...prev,
           [key]: {
@@ -949,6 +981,13 @@ export default function App() {
     d: EditorDraftState
   ): Promise<{ cleanBody: string; allAssets: MediaAsset[]; targetArticleId: string }> => {
     const targetArticleId = d.articleId || d.draftArticleId || makeId('art');
+    logArticleFlow('editor.prepare_media_start', {
+      draftKey: key,
+      targetArticleId,
+      rawBodyLength: d.body.length,
+      knownMediaAssetsCount: d.mediaAssets.length,
+      hasInlineDataImages: d.body.includes('data:image/'),
+    });
     if (!currentUser) {
       return { cleanBody: d.body, allAssets: d.mediaAssets, targetArticleId };
     }
@@ -970,6 +1009,13 @@ export default function App() {
         })
     );
     const allAssets = newAssets.length > 0 ? [...d.mediaAssets, ...newAssets] : d.mediaAssets;
+    logArticleFlow('editor.prepare_media_complete', {
+      draftKey: key,
+      targetArticleId,
+      newInlineAssetsUploaded: newAssets.length,
+      totalAssetsCount: allAssets.length,
+      dehydratedHtmlLength: dehydratedHtml.length,
+    });
     if (newAssets.length > 0 || d.draftArticleId !== targetArticleId) {
       updateDraft(key, (prev) => ({
         ...prev,
@@ -982,9 +1028,30 @@ export default function App() {
   };
 
   const handleSaveDraft = async (key: string): Promise<Article | null> => {
-    if (!currentUser) return null;
+    if (!currentUser) {
+      logArticleFlow('editor.save_draft_aborted', { reason: 'currentUser is null', draftKey: key }, 'error');
+      return null;
+    }
     const d = drafts[key];
-    if (!d) return null;
+    if (!d) {
+      logArticleFlow('editor.save_draft_aborted', { reason: 'draft not found', draftKey: key }, 'error');
+      return null;
+    }
+
+    const resolvedCategory = resolveDraftCategorySlug(d.category_id);
+    logArticleFlow('editor.save_draft_dispatch', {
+      draftKey: key,
+      articleId: d.articleId,
+      draftArticleId: d.draftArticleId,
+      draftStatus: d.status,
+      baseRowVersion: d.base_row_version,
+      baseContentVersion: d.base_content_version,
+      rawCategoryId: d.category_id,
+      resolvedCategory,
+      currentUserId: currentUser.id,
+      currentUserRole: currentUser.role,
+      currentUserActive: currentUser.is_active,
+    });
 
     updateDraft(key, (prev) => ({
       ...prev,
@@ -998,7 +1065,7 @@ export default function App() {
         articleId: d.articleId,
         draftArticleId: targetArticleId,
         author: currentUser,
-        category_id: resolveDraftCategorySlug(d.category_id),
+        category_id: resolvedCategory,
         headline: d.headline,
         subtitle: d.subtitle,
         body: cleanBody,
@@ -1009,6 +1076,14 @@ export default function App() {
         featured_image_credit: d.featured_image_credit,
         featured_image_alt: d.featured_image_alt,
         expectedRowVersion: d.articleId ? d.base_row_version : undefined,
+      });
+
+      logArticleFlow('editor.save_draft_confirmed', {
+        draftKey: key,
+        savedArticleId: saved.id,
+        savedStatus: saved.status,
+        savedRowVersion: saved.row_version,
+        savedContentVersion: saved.content_version,
       });
 
       const savedDraft: EditorDraftState = {
@@ -1043,6 +1118,16 @@ export default function App() {
       return saved;
     } catch (err) {
       const msg = formatUserFacingError(err, 'Save failed.');
+      logArticleFlow(
+        'editor.save_draft_error',
+        {
+          draftKey: key,
+          articleId: d.articleId,
+          userFacingMessage: msg,
+          rawError: err instanceof Error ? err.message : String(err),
+        },
+        'error'
+      );
       updateDraft(key, (prev) => ({
         ...prev,
         save_status: 'error',
@@ -1054,9 +1139,30 @@ export default function App() {
   };
 
   const handleSubmitForReview = async (key: string): Promise<Article | null> => {
-    if (!currentUser) return null;
+    if (!currentUser) {
+      logArticleFlow('editor.submit_aborted', { reason: 'currentUser is null', draftKey: key }, 'error');
+      return null;
+    }
     const d = drafts[key];
-    if (!d) return null;
+    if (!d) {
+      logArticleFlow('editor.submit_aborted', { reason: 'draft not found', draftKey: key }, 'error');
+      return null;
+    }
+
+    const resolvedCategory = resolveDraftCategorySlug(d.category_id);
+    logArticleFlow('editor.submit_dispatch', {
+      draftKey: key,
+      articleId: d.articleId,
+      draftArticleId: d.draftArticleId,
+      draftStatus: d.status,
+      baseRowVersion: d.base_row_version,
+      baseContentVersion: d.base_content_version,
+      rawCategoryId: d.category_id,
+      resolvedCategory,
+      currentUserId: currentUser.id,
+      currentUserRole: currentUser.role,
+      currentUserActive: currentUser.is_active,
+    });
 
     updateDraft(key, (prev) => ({
       ...prev,
@@ -1071,7 +1177,7 @@ export default function App() {
           articleId: d.articleId,
           draftArticleId: targetArticleId,
           author: currentUser,
-          category_id: resolveDraftCategorySlug(d.category_id),
+          category_id: resolvedCategory,
           headline: d.headline,
           subtitle: d.subtitle,
           body: cleanBody,
@@ -1086,6 +1192,14 @@ export default function App() {
         makeRequestKey('sub')
       );
 
+      logArticleFlow('editor.submit_confirmed', {
+        draftKey: key,
+        submittedArticleId: submitted.id,
+        submittedStatus: submitted.status,
+        submittedRowVersion: submitted.row_version,
+        submittedContentVersion: submitted.content_version,
+      });
+
       setDrafts((prev) => {
         const next = { ...prev };
         delete next[key];
@@ -1099,6 +1213,16 @@ export default function App() {
       return submitted;
     } catch (err) {
       const msg = formatUserFacingError(err, 'Submit failed.');
+      logArticleFlow(
+        'editor.submit_error',
+        {
+          draftKey: key,
+          articleId: d.articleId,
+          userFacingMessage: msg,
+          rawError: err instanceof Error ? err.message : String(err),
+        },
+        'error'
+      );
       updateDraft(key, (prev) => ({
         ...prev,
         save_status: 'error',
