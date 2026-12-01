@@ -43,7 +43,6 @@ import {
 } from '../utils/formatting';
 import { EmptyStateIllustration } from './BrandMark';
 import { MediaDrawer } from './MediaDrawer';
-import { logArticleFlow } from '../services/newsroomService';
 
 // ---------------------------------------------------------------------------
 // P11: My Articles View (Reporter / Admin own stories)
@@ -601,12 +600,10 @@ export function ArticleEditorView({
 
   const validateForSubmit = (): string[] => {
     const errs: string[] = [];
-    const trimmedHeadline = draft.headline.trim();
-    const plainBodyText = stripHtmlToText(draft.body);
-    if (trimmedHeadline.length < 5) {
+    if (draft.headline.trim().length < 5) {
       errs.push('Headline must be at least 5 characters.');
     }
-    if (plainBodyText.length < 20) {
+    if (stripHtmlToText(draft.body).length < 20) {
       errs.push('Article body must contain at least 20 characters of story text.');
     }
     if (!draft.category_id) {
@@ -615,25 +612,6 @@ export function ArticleEditorView({
     if (draft.upload_state === 'uploading') {
       errs.push('Please wait for image upload to finish.');
     }
-    logArticleFlow(
-      'ui.validate_for_submit',
-      {
-        draftKey,
-        articleId: draft.articleId,
-        draftArticleId: draft.draftArticleId,
-        status: draft.status,
-        headlineLength: trimmedHeadline.length,
-        plainBodyTextLength: plainBodyText.length,
-        bodyHtmlLength: draft.body.length,
-        categoryId: draft.category_id,
-        uploadState: draft.upload_state,
-        keywordsCount: draft.keywords.length,
-        hasCoverImage: Boolean(draft.featured_image_url),
-        passed: errs.length === 0,
-        validationErrors: errs,
-      },
-      errs.length === 0 ? 'info' : 'warn'
-    );
     return errs;
   };
 
@@ -641,23 +619,11 @@ export function ArticleEditorView({
     const errs = validateForSubmit();
     setValidationErrors(errs);
     if (errs.length === 0) {
-      logArticleFlow('ui.submit_modal_opened', {
-        draftKey,
-        articleId: draft.articleId,
-        status: draft.status,
-      });
       setSubmitModalOpen(true);
     }
   };
 
   const handleConfirmSubmit = async () => {
-    logArticleFlow('ui.submit_confirmed_click', {
-      draftKey,
-      articleId: draft.articleId,
-      draftArticleId: draft.draftArticleId,
-      status: draft.status,
-      baseRowVersion: draft.base_row_version,
-    });
     setSubmitting(true);
     try {
       await onSubmitForReview(draftKey);
@@ -705,17 +671,6 @@ export function ArticleEditorView({
                 type="button"
                 onClick={() => {
                   setValidationErrors([]);
-                  logArticleFlow('ui.save_draft_click', {
-                    draftKey,
-                    articleId: draft.articleId,
-                    draftArticleId: draft.draftArticleId,
-                    status: draft.status,
-                    headlineLength: draft.headline.trim().length,
-                    bodyHtmlLength: draft.body.length,
-                    categoryId: draft.category_id,
-                    baseRowVersion: draft.base_row_version,
-                    dirty: draft.dirty,
-                  });
                   void onSaveDraft(draftKey);
                 }}
                 disabled={draft.save_status === 'saving'}

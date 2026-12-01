@@ -38,6 +38,8 @@ import {
   detectDeviceType,
   extractFirstBodyMediaRef,
   getKigaliDateKey,
+  getMediaReferenceId,
+  resolveArticleImageSrc,
   normalizeKeyword,
   parseYouTubeUrl,
   sanitizeArticleHtml,
@@ -718,13 +720,13 @@ export async function fetchPublishedArticles(): Promise<{ articles: Article[]; f
         return tb - ta;
       });
 
-    // Hydrate cover thumbnail fallback from published media_assets if featured_image_url is empty or rwmedia://
+    // Resolve list thumbnails without changing the article's actual featured image.
     const needsMediaIds: string[] = [];
     for (const art of list) {
       if (!art.featured_image_url || art.featured_image_url.startsWith('rwmedia://')) {
         const ref = extractFirstBodyMediaRef(art.body);
-        if (ref?.src && !ref.src.startsWith('rwmedia://')) {
-          art.featured_image_url = resolveNewsroomAssetUrl(ref.src);
+        if (!getMediaReferenceId(art.featured_image_url) && ref?.src && !ref.src.startsWith('rwmedia://')) {
+          art.list_thumbnail_url = resolveArticleImageSrc(ref.src);
         } else {
           needsMediaIds.push(art.id);
         }
@@ -760,15 +762,11 @@ export async function fetchPublishedArticles(): Promise<{ articles: Article[]; f
           (a) => a.kind !== 'video' && a.mime_type !== 'video/youtube' && Boolean(a.data_url)
         );
         if (assets.length === 0) continue;
-        const explicitId = art.featured_image_url?.startsWith('rwmedia://')
-          ? art.featured_image_url.slice('rwmedia://'.length)
-          : extractFirstBodyMediaRef(art.body)?.mediaId;
-        const matched = (explicitId && assets.find((a) => a.id === explicitId)) || assets[0];
+        const explicitId = getMediaReferenceId(art.featured_image_url) ||
+          extractFirstBodyMediaRef(art.body)?.mediaId;
+        const matched = explicitId ? assets.find((a) => a.id === explicitId) : assets[0];
         if (matched?.data_url) {
-          art.featured_image_url = matched.data_url;
-          if (!art.featured_image_alt && matched.alt_text) {
-            art.featured_image_alt = matched.alt_text;
-          }
+          art.list_thumbnail_url = resolveArticleImageSrc(`rwmedia://${matched.id}`, assets);
         }
       }
     }
@@ -1820,7 +1818,8 @@ export async function fetchPublishedMediaAssetsForArticle(
     );
     const snap = await getDocs(q);
     return snap.docs.map((d) => mapMediaDoc(d.id, d.data() as Record<string, unknown>));
-  } catch {
+  } catch (err) {
+    console.warn('Published article media could not be loaded:', articleId, err);
     return [];
   }
 }

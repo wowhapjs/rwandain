@@ -31,6 +31,7 @@ import {
   formatKigaliShortDate,
   getCategoryLabel,
   hydrateMediaUrlsForDisplay,
+  resolveArticleImageSrc,
   resolveAuthorAvatar,
   resolveAuthorName,
   stripHtmlToText,
@@ -38,14 +39,9 @@ import {
 import { AuthorAvatar, EmptyStateIllustration } from './BrandMark';
 
 function getArticlePreviewImage(art: Article): string | null {
-  if (art.featured_image_url && !art.featured_image_url.startsWith('rwmedia://')) {
-    return art.featured_image_url;
-  }
-  const bodyRef = extractFirstBodyMediaRef(art.body);
-  if (bodyRef?.src && !bodyRef.src.startsWith('rwmedia://')) {
-    return bodyRef.src;
-  }
-  return null;
+  return resolveArticleImageSrc(art.featured_image_url) ||
+    resolveArticleImageSrc(art.list_thumbnail_url) ||
+    resolveArticleImageSrc(extractFirstBodyMediaRef(art.body)?.src);
 }
 
 function ArticleImage({
@@ -1034,10 +1030,15 @@ export function ArticleDetailView({
   const [replyError, setReplyError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const hydratedBody = useMemo(
-    () => hydrateMediaUrlsForDisplay(article.body, mediaAssets, 'published'),
-    [article.body, mediaAssets]
+  const articleMedia = useMemo(
+    () => mediaAssets.filter((asset) => asset.article_id === article.id && asset.is_published),
+    [mediaAssets, article.id]
   );
+  const hydratedBody = useMemo(
+    () => hydrateMediaUrlsForDisplay(article.body, articleMedia, 'published'),
+    [article.body, articleMedia]
+  );
+  const featuredImageSrc = resolveArticleImageSrc(article.featured_image_url, articleMedia);
 
   // Organize comments into top-level threads and nested replies
   const { topLevelComments, repliesByParentId } = useMemo(() => {
@@ -1203,11 +1204,11 @@ export function ArticleDetailView({
         </div>
       </header>
 
-      {article.featured_image_url && (
+      {featuredImageSrc && (
         <figure className="space-y-2">
           <div className="aspect-[16/9] w-full rounded-xl overflow-hidden bg-gray-100">
             <ArticleImage
-              src={article.featured_image_url}
+              src={featuredImageSrc}
               alt={article.featured_image_alt || article.headline}
             />
           </div>

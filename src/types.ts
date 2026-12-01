@@ -77,6 +77,8 @@ export interface Article {
   last_reviewed_version?: number | null;
   revision_note?: string | null;
   featured_image_url?: string | null;
+  // Client-only preview; never persist this as a featured image.
+  list_thumbnail_url?: string | null;
   featured_image_caption?: string | null;
   featured_image_credit?: string | null;
   featured_image_alt?: string | null;

@@ -33,14 +33,12 @@ export interface FirestoreErrorInfo {
       email?: string | null;
     }[];
   };
-  debugContext?: Record<string, unknown>;
 }
 
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null,
-  debugContext?: Record<string, unknown>
+  path: string | null
 ): never {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
@@ -58,9 +56,8 @@ export function handleFirestoreError(
     },
     operationType,
     path,
-    ...(debugContext ? { debugContext } : {}),
   };
-  console.error('[RwandaIn:FirestoreError]', errInfo);
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 

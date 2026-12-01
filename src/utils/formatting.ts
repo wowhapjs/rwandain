@@ -363,10 +363,31 @@ export async function extractInlineDataImagesFromHtml(
   return { dehydratedHtml: container.innerHTML, newAssets };
 }
 
-/**
- * Hydrates rwmedia://<id> tokens into resolved image data URLs (or bundled asset URLs)
- * and renders YouTube iframes cleanly for editor or published article reading.
- */
+// Stored media references are identifiers, not browser-loadable URLs.
+export function getMediaReferenceId(src?: string | null): string | undefined {
+  return /^rwmedia:\/\/([a-zA-Z0-9_-]{1,128})$/i.exec(src || '')?.[1];
+}
+
+// Only return actual photo URLs. Never use another asset as a substitute for a missing ID.
+export function resolveArticleImageSrc(
+  src: string | null | undefined,
+  mediaAssets: MediaAsset[] = []
+): string | null {
+  if (!src) return null;
+  const mediaId = getMediaReferenceId(src);
+  const asset = mediaId ? mediaAssets.find((m) => m.id === mediaId) : undefined;
+  if (mediaId && (!asset || asset.kind === 'video' || asset.mime_type === 'video/youtube')) {
+    return null;
+  }
+  const resolved = resolveNewsroomAssetUrl(mediaId ? asset?.data_url : src);
+  if (!resolved) return null;
+  // Values read from Firestore must remain within the permitted image URL schemes.
+  return /^(?:https?:\/\/|data:image\/(?:png|jpeg|webp);base64,|\/(?!\/))/i.test(resolved)
+    ? resolved
+    : null;
+}
+
+/** Resolve stored media references in the original article layout. */
 export function hydrateMediaUrlsForDisplay(
   rawHtml: string,
   mediaAssets: MediaAsset[],
@@ -378,6 +399,53 @@ export function hydrateMediaUrlsForDisplay(
   const container = document.createElement('div');
   container.innerHTML = clean;
 
+  // Recover photo blocks saved with only rw-photo-* classes. The token itself
+  // is sufficient to identify an asset even when data-* attributes were lost.
+  container.querySelectorAll('img').forEach((img) => {
+    const src = img.getAttribute('src') || '';
+    const fig = img.closest('figure');
+    const blockType = fig?.getAttribute('data-rw-block') || '';
+    const isVideo = blockType.startsWith('video-') ||
+      fig?.getAttribute('data-media-kind') === 'video' ||
+      Array.from(fig?.classList || []).some((c) => c.startsWith('rw-video-'));
+    if (isVideo) return;
+
+    const tokenId = getMediaReferenceId(src);
+    const mediaId = tokenId || img.getAttribute('data-media-id') || fig?.getAttribute('data-media-id');
+    const resolved = tokenId
+      ? resolveArticleImageSrc(src, mediaAssets)
+      : !src && mediaId
+        ? resolveArticleImageSrc(`rwmedia://${mediaId}`, mediaAssets)
+        : resolveArticleImageSrc(src);
+
+    if (resolved) {
+      img.setAttribute('src', resolved);
+      img.setAttribute('referrerpolicy', 'no-referrer');
+    } else if ((/^rwmedia:/i.test(src) || (!src && mediaId)) && mode === 'published') {
+      // Do not send an internal URI to the browser or show a raw filename.
+      // A subsequent media fetch will re-render this from the original body.
+      const placeholder = document.createElement('span');
+      placeholder.setAttribute('role', 'img');
+      placeholder.setAttribute('aria-label', 'Article image unavailable');
+      placeholder.textContent = 'Image unavailable';
+      img.replaceWith(placeholder);
+      return;
+    }
+
+    if (mode === 'editor' && mediaId) {
+      // Restore metadata needed for selection, alignment and dehydrate-on-save.
+      img.setAttribute('data-media-id', mediaId);
+      if (fig) {
+        const align = ['left', 'center', 'right'].find((a) => fig.classList.contains(`rw-photo-${a}`));
+        if (align && !blockType) fig.setAttribute('data-rw-block', `photo-${align}`);
+        if (align || blockType.startsWith('photo-')) {
+          fig.setAttribute('data-media-id', mediaId);
+          fig.setAttribute('data-media-kind', 'photo');
+        }
+      }
+    }
+  });
+
   container.querySelectorAll('figure[data-rw-block]').forEach((fig) => {
     const blockType = fig.getAttribute('data-rw-block') || '';
     const mediaId = fig.getAttribute('data-media-id') || '';
@@ -387,20 +455,6 @@ export function hydrateMediaUrlsForDisplay(
       fig.setAttribute('contenteditable', 'false');
     } else {
       fig.removeAttribute('contenteditable');
-    }
-
-    if (blockType.startsWith('photo-')) {
-      const img = fig.querySelector('img');
-      if (img) {
-        const curSrc = img.getAttribute('src') || '';
-        if (curSrc.startsWith('rwmedia://') && media?.data_url) {
-          img.setAttribute('src', media.data_url);
-        } else {
-          const resolved = resolveNewsroomAssetUrl(curSrc);
-          if (resolved) img.setAttribute('src', resolved);
-        }
-        img.setAttribute('referrerpolicy', 'no-referrer');
-      }
     }
 
     if (blockType.startsWith('video-')) {
@@ -454,22 +508,13 @@ export function extractFirstBodyMediaRef(
     const clean = sanitizeArticleHtml(html);
     const container = document.createElement('div');
     container.innerHTML = clean;
-    const figs = container.querySelectorAll('figure[data-rw-block]');
-    for (const fig of figs) {
-      const kind = fig.getAttribute('data-media-kind');
-      const block = fig.getAttribute('data-rw-block') || '';
-      if (kind === 'video' || block.startsWith('video-')) continue;
-      const mediaId = fig.getAttribute('data-media-id') || undefined;
-      const img = fig.querySelector('img');
-      const src = img?.getAttribute('src') || undefined;
-      if (mediaId || src) {
-        return { mediaId, src };
-      }
-    }
-    const fallbackImg = container.querySelector('img');
-    if (fallbackImg) {
-      const src = fallbackImg.getAttribute('src') || undefined;
-      const mediaId = fallbackImg.getAttribute('data-media-id') || undefined;
+    for (const img of Array.from(container.querySelectorAll('img'))) {
+      const fig = img.closest('figure');
+      const block = fig?.getAttribute('data-rw-block') || '';
+      if (fig?.getAttribute('data-media-kind') === 'video' || block.startsWith('video-') ||
+          Array.from(fig?.classList || []).some((c) => c.startsWith('rw-video-'))) continue;
+      const src = img.getAttribute('src') || undefined;
+      const mediaId = getMediaReferenceId(src) || img.getAttribute('data-media-id') || fig?.getAttribute('data-media-id') || undefined;
       if (src || mediaId) return { mediaId, src };
     }
     return null;
@@ -478,7 +523,7 @@ export function extractFirstBodyMediaRef(
   const srcMatch = html.match(/<img[^>]+src=["']([^"']+)["']/i);
   if (idMatch || srcMatch) {
     return {
-      mediaId: idMatch?.[1],
+      mediaId: getMediaReferenceId(srcMatch?.[1]) || idMatch?.[1],
       src: srcMatch?.[1],
     };
   }

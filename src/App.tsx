@@ -224,6 +224,7 @@ export default function App() {
   const [returnStack, setReturnStack] = useState<{ page: PageId; tab: string } | null>(null);
   const [activeArticleDetail, setActiveArticleDetail] = useState<Article | null>(null);
   const [detailMediaAssets, setDetailMediaAssets] = useState<MediaAsset[]>([]);
+  const detailRequestId = useRef(0);
   const [detailComments, setDetailComments] = useState<ArticleComment[]>([]);
   const [commentsLoading, setCommentsLoading] = useState<boolean>(false);
   const [commentsError, setCommentsError] = useState<string | null>(null);
@@ -504,24 +505,30 @@ export default function App() {
   }, [clearPrivateState, refreshCmsData, refreshPublicData]);
 
   const loadDetailExtras = useCallback(async (articleId: string) => {
+    const requestId = ++detailRequestId.current;
     setCommentsLoading(true);
     setCommentsError(null);
     setDetailMediaAssets([]);
     setDetailComments([]);
-    try {
-      const [assets, cmts] = await Promise.all([
-        fetchPublishedMediaAssetsForArticle(articleId),
-        fetchCommentsForArticle(articleId),
-      ]);
-      setDetailMediaAssets(assets);
-      setDetailComments(cmts);
-    } catch (err) {
-      setCommentsError(
-        err instanceof Error ? err.message : 'Unable to load article comments.'
-      );
-    } finally {
-      setCommentsLoading(false);
-    }
+    // Media and comments must load independently. A comment permission or
+    // network error must not discard a successful media response.
+    await Promise.allSettled([
+      fetchPublishedMediaAssetsForArticle(articleId).then((assets) => {
+        if (detailRequestId.current === requestId) setDetailMediaAssets(assets);
+      }),
+      fetchCommentsForArticle(articleId)
+        .then((cmts) => {
+          if (detailRequestId.current === requestId) setDetailComments(cmts);
+        })
+        .catch((err) => {
+          if (detailRequestId.current === requestId) {
+            setCommentsError(err instanceof Error ? err.message : 'Unable to load article comments.');
+          }
+        })
+        .finally(() => {
+          if (detailRequestId.current === requestId) setCommentsLoading(false);
+        }),
+    ]);
   }, []);
 
   // Handle initial URL hash deep links (#article=slug, #category=slug, #search)
