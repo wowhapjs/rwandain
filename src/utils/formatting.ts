@@ -549,20 +549,13 @@ export function formatUserFacingError(err: unknown, fallback: string): string {
         error?: string;
         operationType?: string;
         path?: string;
-        debugContext?: { failedStep?: string; ruleHint?: string };
       };
       if (parsed && typeof parsed.error === 'string') {
         if (parsed.error.toLowerCase().includes('permission')) {
           const scope = parsed.path
             ? ` (${parsed.operationType || 'write'} on ${parsed.path})`
             : '';
-          const stepHint = parsed.debugContext?.failedStep
-            ? ` [Step: ${parsed.debugContext.failedStep}]`
-            : '';
-          const ruleHint = parsed.debugContext?.ruleHint
-            ? ` ${parsed.debugContext.ruleHint}`
-            : '';
-          return `Missing or insufficient permissions for this action${scope}${stepHint}.${ruleHint} Refresh the page and verify your account role (check browser console [RwandaIn:ArticleFlow] logs for full trace).`;
+          return `Missing or insufficient permissions for this action${scope}. Refresh the page and verify your account role.`;
         }
         return parsed.error;
       }

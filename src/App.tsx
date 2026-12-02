@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { INITIAL_CATEGORIES } from './data/seedData';
-import { auth, testConnection } from './firebase';
+import { auth } from './firebase';
 import {
   adminApproveAndPublish,
   adminBulkApprove,
@@ -18,9 +18,11 @@ import {
   adminSetArticlePriority,
   adminUnpublishArticle,
   adminUpdateUserRoleAndActive,
+  clearAdminAnalyticsCache,
   createArticleComment,
   deleteArticleComment,
   ensureUserProfile,
+  fetchAdminAnalytics,
   fetchAllArticlesForAdmin,
   fetchAllUsers,
   fetchArticleForCms,
@@ -35,7 +37,6 @@ import {
   fetchReviewedArticleVersions,
   fetchUserInvites,
   getAnalyticsConsent,
-  logArticleFlow,
   makeId,
   recordAdminReviewOpened,
   recordPublicPageView,
@@ -215,6 +216,9 @@ export default function App() {
   const [userInvites, setUserInvites] = useState<UserInvite[]>([]);
   const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
   const [analyticsError, setAnalyticsError] = useState<boolean>(false);
+  const cmsArticleRequest = useRef(0);
+  const cmsPeopleRequest = useRef(0);
+  const analyticsRequest = useRef(0);
   const [cmsLoading, setCmsLoading] = useState<boolean>(false);
   const [cmsError, setCmsError] = useState<string | null>(null);
 
@@ -309,9 +313,14 @@ export default function App() {
     setReviewedVersions({});
     setAllUsers([]);
     setUserInvites([]);
+    cmsArticleRequest.current++;
+    cmsPeopleRequest.current++;
+    analyticsRequest.current++;
+    clearAdminAnalyticsCache();
     setAnalytics(null);
     setAnalyticsError(false);
     setCmsError(null);
+    setCmsLoading(false);
     setActiveReviewArticle(null);
     setReviewMediaAssets([]);
     setActiveDraftKey('new');
@@ -348,78 +357,104 @@ export default function App() {
     }
   }, []);
 
-  // Load Private CMS Data for authenticated Reporter / Admin
-  const refreshCmsData = useCallback(async (user: UserProfile | null) => {
-    if (!user || (user.role !== 'reporter' && user.role !== 'admin')) {
-      return;
+  // Public mutations need a fresh article list, not an unrelated directory reload.
+  const refreshPublishedList = useCallback(async () => {
+    try {
+      const result = await fetchPublishedArticles();
+      setPublishedArticles(result.articles);
+      setPublicError(null);
+    } catch (err) {
+      setPublicError(err instanceof Error ? err.message : 'Unable to fetch published stories.');
     }
+  }, []);
+
+  // Fetch only the CMS domain that changed. Full refresh remains available on demand.
+  const refreshCmsData = useCallback(async (user: UserProfile | null, scope: 'all' | 'articles' | 'people' = 'all') => {
+    if (!user || !user.is_active || (user.role !== 'reporter' && user.role !== 'admin')) return;
+    const articleRequest = scope !== 'people' ? ++cmsArticleRequest.current : null;
+    const peopleRequest = user.role === 'admin' && scope !== 'articles' ? ++cmsPeopleRequest.current : null;
+    const isCurrent = () => auth.currentUser?.uid === user.id;
     setCmsLoading(true);
     setCmsError(null);
     try {
       if (user.display_name) {
-        setAuthorNames((prev) => ({ ...prev, [user.id]: user.display_name }));
+        setAuthorNames(prev => ({ ...prev, [user.id]: user.display_name }));
+        setAuthorAvatars(prev => ({ ...prev, [user.id]: user.photo_url || null }));
       }
-      setAuthorAvatars((prev) => ({ ...prev, [user.id]: user.photo_url || null }));
-      const mine = await fetchMyArticles(user.id);
-      setMyArticles(mine);
-
       if (user.role === 'admin') {
-        const [allArts, revMap, usersList, invitesList] = await Promise.all([
-          fetchAllArticlesForAdmin(),
-          fetchReviewedArticleVersions(),
-          fetchAllUsers(),
-          fetchUserInvites(),
-        ]);
-        const purged = await adminPurgeExpiredTrash(user, allArts);
-        const latestAll = purged > 0 ? await fetchAllArticlesForAdmin() : allArts;
-        setAdminArticles(latestAll);
-        setReviewedVersions(revMap);
-        setAllUsers(usersList);
-        setUserInvites(invitesList);
-        setAuthorNames((prev) => {
-          const next = { ...prev };
-          for (const u of usersList) {
-            if (u.display_name) {
-              next[u.id] = u.display_name;
-            }
+        if (scope !== 'people') {
+          const all = await fetchAllArticlesForAdmin();
+          if (!isCurrent()) return;
+          const purged = scope === 'all' ? await adminPurgeExpiredTrash(user, all) : 0;
+          const latest = purged > 0 ? await fetchAllArticlesForAdmin() : all;
+          const reviews = await fetchReviewedArticleVersions();
+          if (!isCurrent()) return;
+          if (articleRequest === cmsArticleRequest.current) {
+            setAdminArticles(latest);
+            // The admin collection already includes their own articles.
+            setMyArticles(latest.filter(a => a.author_id === user.id && !a.is_deleted).sort((a,b) =>
+              new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()));
+            setReviewedVersions(reviews);
           }
-          return next;
-        });
-        setAuthorAvatars((prev) => {
-          const next = { ...prev };
-          for (const u of usersList) {
-            next[u.id] = u.photo_url || null;
-          }
-          return next;
-        });
-
-        // Isolate analytics errors (X12) so dashboard remains operational
-        try {
-          const { fetchAdminAnalytics } = await import('./services/newsroomService');
-          const summary = await fetchAdminAnalytics();
-          setAnalytics(summary);
-          setAnalyticsError(false);
-        } catch {
-          setAnalytics(null);
-          setAnalyticsError(true);
         }
+        if (scope !== 'articles') {
+          const [users, invites] = await Promise.all([fetchAllUsers(), fetchUserInvites()]);
+          if (!isCurrent() || peopleRequest !== cmsPeopleRequest.current) return;
+          setAllUsers(users);
+          setUserInvites(invites);
+          setAuthorNames(prev => ({ ...prev, ...Object.fromEntries(users.filter(u => u.display_name).map(u => [u.id,u.display_name])) }));
+          setAuthorAvatars(prev => ({ ...prev, ...Object.fromEntries(users.map(u => [u.id,u.photo_url || null])) }));
+        }
+      } else if (scope !== 'people') {
+        const mine = await fetchMyArticles(user.id);
+        if (isCurrent() && articleRequest === cmsArticleRequest.current) setMyArticles(mine);
       }
     } catch (err) {
-      setCmsError(
-        err instanceof Error ? err.message : 'Unable to refresh editorial workspace data.'
-      );
+      if (isCurrent()) setCmsError(err instanceof Error ? err.message : 'Unable to refresh editorial workspace data.');
     } finally {
-      setCmsLoading(false);
+      if (isCurrent()) setCmsLoading(false);
     }
   }, []);
 
-  // Bootstrap connection + Public data + Firebase Auth listener
+  // Analytics is independent of article/user changes. Refresh when opening the dashboard
+  // or pressing its refresh button; the service coalesces requests and caches for 10 minutes.
+  const refreshAnalytics = useCallback(async (uid: string) => {
+    const request = ++analyticsRequest.current;
+    try {
+      const summary = await fetchAdminAnalytics();
+      if (auth.currentUser?.uid !== uid || request !== analyticsRequest.current) return;
+      setAnalytics(summary);
+      setAnalyticsError(false);
+    } catch {
+      if (auth.currentUser?.uid === uid && request === analyticsRequest.current) setAnalyticsError(true);
+    }
+  }, []);
   useEffect(() => {
-    void testConnection();
+    if (activePage === 'P06' && currentUser?.role === 'admin' && currentUser.is_active) {
+      void refreshAnalytics(currentUser.id);
+    }
+  }, [activePage, currentUser?.id, currentUser?.role, currentUser?.is_active, refreshAnalytics]);
+
+  // Use the server-confirmed article returned by save/submit instead of reading every article again.
+  const applySavedArticle = (article: Article, user: UserProfile) => {
+    if (auth.currentUser?.uid !== user.id) return;
+    cmsArticleRequest.current++; // A slower previous list request cannot overwrite this confirmed mutation.
+    const upsert = (list: Article[], bySubmission: boolean) => [article, ...list.filter(a => a.id !== article.id)]
+      .sort((a,b) => new Date((bySubmission && b.submitted_at) || b.updated_at).getTime() -
+        new Date((bySubmission && a.submitted_at) || a.updated_at).getTime());
+    if (article.author_id === user.id) setMyArticles(prev => article.is_deleted ? prev.filter(a => a.id !== article.id) : upsert(prev, false));
+    if (user.role === 'admin') setAdminArticles(prev => upsert(prev, true));
+    // If the user saved before a list load completed, reconcile the rest of that list.
+    if (cmsLoading) void refreshCmsData(user, 'articles');
+  };
+
+  // Public data + Firebase Auth listener
+  useEffect(() => {
     void refreshPublicData();
 
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser || !fbUser.email) {
+        clearAdminAnalyticsCache();
         setCurrentUser((prev) => {
           if (prev) clearPrivateState(prev.id);
           return null;
@@ -734,13 +769,9 @@ export default function App() {
       setCurrentUser(profile);
       setAuthError(null);
       if (profile.role === 'admin') {
-        await seedInitialNewsroomIfEmpty(profile);
-        await refreshPublicData();
-        await refreshCmsData(profile);
         setActiveTabId('dashboard');
         setActivePage('P06');
       } else if (profile.role === 'reporter') {
-        await refreshCmsData(profile);
         setActiveTabId('my_articles');
         setActivePage('P11');
       } else {
@@ -764,6 +795,18 @@ export default function App() {
       const fresh = await refreshUserProfile(currentUser.id);
       if (fresh) {
         setCurrentUser(fresh);
+        if (fresh.role !== 'admin' || !fresh.is_active) {
+          cmsArticleRequest.current++;
+          cmsPeopleRequest.current++;
+          analyticsRequest.current++;
+          clearAdminAnalyticsCache();
+          setAnalytics(null);
+          setAnalyticsError(false);
+          setAdminArticles([]);
+          setReviewedVersions({});
+          setAllUsers([]);
+          setUserInvites([]);
+        }
         if (fresh.role === 'reporter' || fresh.role === 'admin') {
           await refreshCmsData(fresh);
         }
@@ -913,15 +956,6 @@ export default function App() {
   };
 
   const handleOpenEditArticle = async (article: Article) => {
-    logArticleFlow('editor.open_article_start', {
-      articleId: article.id,
-      snapshotAuthorId: article.author_id,
-      snapshotStatus: article.status,
-      snapshotRowVersion: article.row_version,
-      snapshotContentVersion: article.content_version,
-      currentUserId: currentUser?.id ?? null,
-      currentUserRole: currentUser?.role ?? null,
-    });
 
     let latest = article;
     let assets: MediaAsset[] = [];
@@ -932,34 +966,13 @@ export default function App() {
       ]);
       if (fresh) latest = fresh;
       assets = loadedAssets;
-      logArticleFlow('editor.open_article_fetched', {
-        articleId: latest.id,
-        freshLoaded: Boolean(fresh),
-        serverAuthorId: latest.author_id,
-        serverStatus: latest.status,
-        serverRowVersion: latest.row_version,
-        serverContentVersion: latest.content_version,
-        mediaAssetsCount: assets.length,
-      });
-    } catch (fetchErr) {
-      logArticleFlow(
-        'editor.open_article_fetch_fallback',
-        {
-          articleId: article.id,
-          error: fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
-        },
-        'warn'
-      );
+    } catch {
+      // Use existing article snapshot if fetching fails.
     }
     const key = latest.id;
     setDrafts((prev) => {
       const existing = prev[key];
       if (existing && existing.dirty) {
-        logArticleFlow('editor.open_article_restore_dirty_local', {
-          articleId: key,
-          localRowVersion: existing.base_row_version,
-          serverRowVersion: latest.row_version,
-        });
         return {
           ...prev,
           [key]: {
@@ -988,13 +1001,6 @@ export default function App() {
     d: EditorDraftState
   ): Promise<{ cleanBody: string; allAssets: MediaAsset[]; targetArticleId: string }> => {
     const targetArticleId = d.articleId || d.draftArticleId || makeId('art');
-    logArticleFlow('editor.prepare_media_start', {
-      draftKey: key,
-      targetArticleId,
-      rawBodyLength: d.body.length,
-      knownMediaAssetsCount: d.mediaAssets.length,
-      hasInlineDataImages: d.body.includes('data:image/'),
-    });
     if (!currentUser) {
       return { cleanBody: d.body, allAssets: d.mediaAssets, targetArticleId };
     }
@@ -1016,13 +1022,6 @@ export default function App() {
         })
     );
     const allAssets = newAssets.length > 0 ? [...d.mediaAssets, ...newAssets] : d.mediaAssets;
-    logArticleFlow('editor.prepare_media_complete', {
-      draftKey: key,
-      targetArticleId,
-      newInlineAssetsUploaded: newAssets.length,
-      totalAssetsCount: allAssets.length,
-      dehydratedHtmlLength: dehydratedHtml.length,
-    });
     if (newAssets.length > 0 || d.draftArticleId !== targetArticleId) {
       updateDraft(key, (prev) => ({
         ...prev,
@@ -1036,29 +1035,14 @@ export default function App() {
 
   const handleSaveDraft = async (key: string): Promise<Article | null> => {
     if (!currentUser) {
-      logArticleFlow('editor.save_draft_aborted', { reason: 'currentUser is null', draftKey: key }, 'error');
       return null;
     }
     const d = drafts[key];
     if (!d) {
-      logArticleFlow('editor.save_draft_aborted', { reason: 'draft not found', draftKey: key }, 'error');
       return null;
     }
 
     const resolvedCategory = resolveDraftCategorySlug(d.category_id);
-    logArticleFlow('editor.save_draft_dispatch', {
-      draftKey: key,
-      articleId: d.articleId,
-      draftArticleId: d.draftArticleId,
-      draftStatus: d.status,
-      baseRowVersion: d.base_row_version,
-      baseContentVersion: d.base_content_version,
-      rawCategoryId: d.category_id,
-      resolvedCategory,
-      currentUserId: currentUser.id,
-      currentUserRole: currentUser.role,
-      currentUserActive: currentUser.is_active,
-    });
 
     updateDraft(key, (prev) => ({
       ...prev,
@@ -1085,13 +1069,6 @@ export default function App() {
         expectedRowVersion: d.articleId ? d.base_row_version : undefined,
       });
 
-      logArticleFlow('editor.save_draft_confirmed', {
-        draftKey: key,
-        savedArticleId: saved.id,
-        savedStatus: saved.status,
-        savedRowVersion: saved.row_version,
-        savedContentVersion: saved.content_version,
-      });
 
       const savedDraft: EditorDraftState = {
         ...articleToDraft(saved, allAssets),
@@ -1114,27 +1091,14 @@ export default function App() {
         setActivePage('P09');
       }
 
+      applySavedArticle(saved, currentUser);
       if (saved.status === 'published') {
-        if (activeArticleDetail?.id === saved.id) {
-          setActiveArticleDetail(saved);
-        }
-        await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
-      } else {
-        await refreshCmsData(currentUser);
+        if (activeArticleDetail?.id === saved.id) setActiveArticleDetail(saved);
+        await refreshPublishedList();
       }
       return saved;
     } catch (err) {
       const msg = formatUserFacingError(err, 'Save failed.');
-      logArticleFlow(
-        'editor.save_draft_error',
-        {
-          draftKey: key,
-          articleId: d.articleId,
-          userFacingMessage: msg,
-          rawError: err instanceof Error ? err.message : String(err),
-        },
-        'error'
-      );
       updateDraft(key, (prev) => ({
         ...prev,
         save_status: 'error',
@@ -1147,29 +1111,14 @@ export default function App() {
 
   const handleSubmitForReview = async (key: string): Promise<Article | null> => {
     if (!currentUser) {
-      logArticleFlow('editor.submit_aborted', { reason: 'currentUser is null', draftKey: key }, 'error');
       return null;
     }
     const d = drafts[key];
     if (!d) {
-      logArticleFlow('editor.submit_aborted', { reason: 'draft not found', draftKey: key }, 'error');
       return null;
     }
 
     const resolvedCategory = resolveDraftCategorySlug(d.category_id);
-    logArticleFlow('editor.submit_dispatch', {
-      draftKey: key,
-      articleId: d.articleId,
-      draftArticleId: d.draftArticleId,
-      draftStatus: d.status,
-      baseRowVersion: d.base_row_version,
-      baseContentVersion: d.base_content_version,
-      rawCategoryId: d.category_id,
-      resolvedCategory,
-      currentUserId: currentUser.id,
-      currentUserRole: currentUser.role,
-      currentUserActive: currentUser.is_active,
-    });
 
     updateDraft(key, (prev) => ({
       ...prev,
@@ -1199,13 +1148,6 @@ export default function App() {
         makeRequestKey('sub')
       );
 
-      logArticleFlow('editor.submit_confirmed', {
-        draftKey: key,
-        submittedArticleId: submitted.id,
-        submittedStatus: submitted.status,
-        submittedRowVersion: submitted.row_version,
-        submittedContentVersion: submitted.content_version,
-      });
 
       setDrafts((prev) => {
         const next = { ...prev };
@@ -1214,22 +1156,12 @@ export default function App() {
         return next;
       });
       setActiveDraftKey('new');
-      await refreshCmsData(currentUser);
+      applySavedArticle(submitted, currentUser);
       setActiveTabId(currentUser.role === 'admin' ? 'approval' : 'my_articles');
       setActivePage(currentUser.role === 'admin' ? 'P05' : 'P11');
       return submitted;
     } catch (err) {
       const msg = formatUserFacingError(err, 'Submit failed.');
-      logArticleFlow(
-        'editor.submit_error',
-        {
-          draftKey: key,
-          articleId: d.articleId,
-          userFacingMessage: msg,
-          rawError: err instanceof Error ? err.message : String(err),
-        },
-        'error'
-      );
       updateDraft(key, (prev) => ({
         ...prev,
         save_status: 'error',
@@ -1429,7 +1361,8 @@ export default function App() {
     if (activeReviewArticle?.id === updated.id) {
       setActiveReviewArticle(updated);
     }
-    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    applySavedArticle(updated, currentUser);
+    if (article.status === 'published' || updated.status === 'published') await refreshPublishedList();
   };
 
   const handleAdminApprove = async (
@@ -1449,7 +1382,8 @@ export default function App() {
     if (activeReviewArticle?.id === updated.id) {
       setActiveReviewArticle(updated);
     }
-    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    applySavedArticle(updated, currentUser);
+    if (article.status === 'published' || updated.status === 'published') await refreshPublishedList();
     return true;
   };
 
@@ -1458,7 +1392,7 @@ export default function App() {
       return { publishedCount: 0, failedItems: [] };
     }
     const res = await adminBulkApprove(list, reviewedVersions, currentUser);
-    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    await Promise.all([refreshPublishedList(), refreshCmsData(currentUser, 'articles')]);
     return res;
   };
 
@@ -1476,7 +1410,7 @@ export default function App() {
     if (activeReviewArticle?.id === updated.id) {
       setActiveReviewArticle(updated);
     }
-    await refreshCmsData(currentUser);
+    applySavedArticle(updated, currentUser);
     return true;
   };
 
@@ -1490,7 +1424,8 @@ export default function App() {
     if (activeReviewArticle?.id === updated.id) {
       setActiveReviewArticle(updated);
     }
-    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    applySavedArticle(updated, currentUser);
+    if (article.status === 'published' || updated.status === 'published') await refreshPublishedList();
     return true;
   };
 
@@ -1510,34 +1445,41 @@ export default function App() {
     if (activeReviewArticle?.id === updated.id) {
       setActiveReviewArticle(updated);
     }
-    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    applySavedArticle(updated, currentUser);
+    if (article.status === 'published' || updated.status === 'published') await refreshPublishedList();
     return true;
   };
 
   const handleAdminMoveToTrash = async (article: Article): Promise<boolean> => {
     if (!currentUser || currentUser.role !== 'admin') return false;
-    await adminMoveArticleToTrash(article.id, article.row_version, currentUser);
+    const updated = await adminMoveArticleToTrash(article.id, article.row_version, currentUser);
     if (activeReviewArticle?.id === article.id) {
       setActiveReviewArticle(null);
     }
     if (activeArticleDetail?.id === article.id) {
       setActiveArticleDetail(null);
     }
-    await Promise.all([refreshPublicData(), refreshCmsData(currentUser)]);
+    applySavedArticle(updated, currentUser);
+    if (article.status === 'published') await refreshPublishedList();
     return true;
   };
 
   const handleAdminRestoreFromTrash = async (article: Article): Promise<boolean> => {
     if (!currentUser || currentUser.role !== 'admin') return false;
-    await adminRestoreArticleFromTrash(article.id, article.row_version, currentUser);
-    await refreshCmsData(currentUser);
+    const updated = await adminRestoreArticleFromTrash(article.id, article.row_version, currentUser);
+    applySavedArticle(updated, currentUser);
     return true;
   };
 
   const handleAdminPermanentDelete = async (article: Article): Promise<boolean> => {
     if (!currentUser || currentUser.role !== 'admin') return false;
     await adminPermanentlyDeleteArticle(article.id, currentUser);
-    await refreshCmsData(currentUser);
+    if (auth.currentUser?.uid === currentUser.id) {
+      cmsArticleRequest.current++;
+      setAdminArticles(prev => prev.filter(a => a.id !== article.id));
+      setMyArticles(prev => prev.filter(a => a.id !== article.id));
+      setReviewedVersions(prev => { const next = { ...prev }; delete next[article.id]; return next; });
+    }
     return true;
   };
 
@@ -1547,8 +1489,27 @@ export default function App() {
     isActive: boolean
   ) => {
     if (!currentUser || currentUser.role !== 'admin') return;
-    await adminUpdateUserRoleAndActive(userId, role, isActive, currentUser);
-    await refreshCmsData(currentUser);
+    const updated = await adminUpdateUserRoleAndActive(userId, role, isActive, currentUser);
+    if (userId === currentUser.id && (updated.role !== 'admin' || !updated.is_active)) {
+      cmsArticleRequest.current++;
+      cmsPeopleRequest.current++;
+      analyticsRequest.current++;
+      clearAdminAnalyticsCache();
+      setAnalytics(null);
+      setAnalyticsError(false);
+      setAdminArticles([]);
+      setReviewedVersions({});
+      setAllUsers([]);
+      setUserInvites([]);
+      setCurrentUser(updated);
+      if (!updated.is_active) { await handleSignOut(); return; }
+      setActiveTabId(updated.role === 'reporter' ? 'my_articles' : 'account');
+      setActivePage(updated.role === 'reporter' ? 'P11' : 'P07');
+      if (updated.role === 'reporter') await refreshCmsData(updated, 'articles');
+      else setMyArticles([]);
+      return;
+    }
+    await refreshCmsData(currentUser, 'people');
   };
 
   const handleAdminCreateInvite = async (
@@ -1558,13 +1519,13 @@ export default function App() {
   ) => {
     if (!currentUser || currentUser.role !== 'admin') return;
     await adminCreateUserInvite(email, displayName, role, currentUser);
-    await refreshCmsData(currentUser);
+    await refreshCmsData(currentUser, 'people');
   };
 
   const handleAdminDeleteInvite = async (email: string) => {
     if (!currentUser || currentUser.role !== 'admin') return;
     await adminDeleteUserInvite(email);
-    await refreshCmsData(currentUser);
+    await refreshCmsData(currentUser, 'people');
   };
 
   const handleAdminSaveCategories = async () => {
@@ -1575,21 +1536,18 @@ export default function App() {
       currentUser
     );
     setCategories(updated);
-    void refreshPublicData();
   };
 
   const handleAdminCreateCategory = async (name: string) => {
     if (!currentUser || currentUser.role !== 'admin') return;
     const updated = await adminCreateCategory(name, categories, currentUser);
     setCategories(updated);
-    void refreshPublicData();
   };
 
   const handleAdminDeleteCategory = async (categoryId: string) => {
     if (!currentUser || currentUser.role !== 'admin') return;
     const updated = await adminDeleteCategory(categoryId, categories, currentUser);
     setCategories(updated);
-    void refreshPublicData();
   };
 
   // ---------------------------------------------------------------------------
@@ -1725,7 +1683,7 @@ export default function App() {
                 onChangeFilter={(f) =>
                   setTaskState((prev) => ({ ...prev, myArticlesFilter: f }))
                 }
-                onRefresh={() => void refreshCmsData(currentUser)}
+                onRefresh={() => void refreshCmsData(currentUser, 'articles')}
                 onCreateNew={handleOpenCreateNew}
                 onEditArticle={(art) => void handleOpenEditArticle(art)}
                 onPreviewArticle={async (art) => {
@@ -1804,7 +1762,7 @@ export default function App() {
                 analytics={analytics}
                 analyticsError={analyticsError}
                 loading={cmsLoading}
-                onRefresh={() => void refreshCmsData(currentUser)}
+                onRefresh={() => { void refreshCmsData(currentUser); void refreshAnalytics(currentUser.id); }}
                 onJumpToApproval={(tab) => {
                   setTaskState((prev) => ({
                     ...prev,
@@ -1844,7 +1802,7 @@ export default function App() {
                 onChangeSelectedIds={(ids) =>
                   setTaskState((prev) => ({ ...prev, approvalSelectedIds: ids }))
                 }
-                onRefresh={() => void refreshCmsData(currentUser)}
+                onRefresh={() => void refreshCmsData(currentUser, 'articles')}
                 onReviewArticle={(art) => void handleOpenAdminReview(art)}
                 onEditArticle={(art) => void handleOpenEditArticle(art)}
                 onBulkApprove={handleAdminBulkApprove}
@@ -1863,7 +1821,7 @@ export default function App() {
                 invites={userInvites}
                 currentUser={currentUser}
                 loading={cmsLoading}
-                onRefresh={() => void refreshCmsData(currentUser)}
+                onRefresh={() => void refreshCmsData(currentUser, 'people')}
                 onUpdateUser={handleAdminUpdateUser}
                 onCreateInvite={handleAdminCreateInvite}
                 onDeleteInvite={handleAdminDeleteInvite}

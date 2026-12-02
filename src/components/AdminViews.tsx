@@ -414,7 +414,8 @@ export function AdminDashboardView({
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-sm font-extrabold text-[#202B33]">Daily Page Views (7d)</h3>
-                <p className="text-xs text-gray-500">Africa/Kigali daily rollup</p>
+                <p className="text-xs text-gray-500">Africa/Kigali daily rollup · 10 min refresh cooldown</p>
+                <p className="text-xs text-gray-500">Last loaded: {new Date(analytics.lastUpdated).toLocaleTimeString('en-GB', { timeZone: 'Africa/Kigali', hour: '2-digit', minute: '2-digit' })} CAT</p>
               </div>
               <span className="text-xl font-extrabold text-[#5684FF] tabular-nums">
                 {analytics.totalDailyPV}
