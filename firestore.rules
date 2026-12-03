@@ -66,6 +66,54 @@ service cloud.firestore {
       return isBootstrapAdmin() || (isActiveUser() && userDoc().role in ['reporter', 'admin']);
     }
 
+    // A public projection must be discarded in the SAME commit as a change
+    // to its published source. Legacy clients may operate until the feed exists.
+    function feedPath() {
+      return /databases/$(database)/documents/public_feed/home;
+    }
+    function feedDirtyInSameWrite() {
+      return !exists(feedPath()) || (
+        getAfter(feedPath()).data.valid == false
+        && getAfter(feedPath()).data.payload == ''
+        && getAfter(feedPath()).data.updated_at == request.time
+        && getAfter(feedPath()).data.generation != get(feedPath()).data.generation
+      );
+    }
+    function validFeedDocument(data) {
+      return data.keys().hasAll(['schema_version', 'valid', 'generation', 'updated_at', 'payload'])
+        && data.keys().hasOnly(['schema_version', 'valid', 'generation', 'updated_at', 'payload', 'normalized'])
+        && (!('normalized' in data) || data.normalized is bool)
+        && data.schema_version == 1
+        && data.valid is bool
+        && isValidId(data.generation)
+        && data.updated_at == request.time
+        && data.payload is string
+        && data.payload.size() <= 750000
+        && (data.valid == true ? data.payload.size() > 0 : data.payload == '');
+    }
+    function canInvalidateFeed() {
+      return isStaffWriter() || (isSignedIn()
+        && getAfter(/databases/$(database)/documents/author_profiles/$(request.auth.uid)).data.updated_at == request.time);
+    }
+
+    // Only this one derived public document is readable. A trusted active admin
+    // builds it from published sources; reporters/readers cannot publish payloads.
+    match /public_feed/{feedId} {
+      allow get: if feedId == 'home';
+      allow list, delete: if false;
+      allow create: if feedId == 'home' && validFeedDocument(incoming())
+        && incoming().valid == false && !('normalized' in incoming()) && canInvalidateFeed();
+      allow update: if feedId == 'home' && validFeedDocument(incoming()) && (
+        (incoming().valid == false && canInvalidateFeed()
+          && incoming().generation != existing().generation
+          && (incoming().get('normalized', false) == existing().get('normalized', false)
+            || (isActiveUser() && isAdmin() && incoming().get('normalized', false) == true)))
+        || (incoming().valid == true && isActiveUser() && isAdmin() && incoming().normalized == true
+          && existing().get('normalized', false) == true
+          && incoming().generation == existing().generation)
+      );
+    }
+
     function isValidCategoryId(cat) {
       return cat is string && cat.size() >= 2 && cat.size() <= 40 && cat.matches('^[a-z0-9][a-z0-9\\-]*$');
     }
@@ -275,6 +323,8 @@ service cloud.firestore {
           || (
             old.status in ['pending_review', 'revision_required', 'unpublished']
             && data.status == 'published'
+            && (!('is_deleted' in data) || data.is_deleted == false)
+            && (!exists(feedPath()) || data.get('is_deleted', true) == false)
             && ('last_reviewed_version' in data) && data.last_reviewed_version == old.content_version
             && (!('revision_note' in data) || data.revision_note == null)
             && ('published_at' in data) && data.published_at == request.time
@@ -284,7 +334,7 @@ service cloud.firestore {
             && ('body' in data) && data.body is string && data.body.size() >= 10 && data.body.size() <= 400000
             && data.diff(old).affectedKeys().hasOnly([
               'status', 'priority', 'headline_promoted_at', 'published_at',
-              'last_reviewed_version', 'revision_note', 'row_version', 'updated_at'
+              'last_reviewed_version', 'revision_note', 'row_version', 'updated_at', 'is_deleted'
             ])
           )
           // Action 6: Admin Request Revision (Pending Review -> Revision Required, reason required, reset priority to normal)
@@ -606,11 +656,18 @@ service cloud.firestore {
     // 1b. Public Author Profiles (Non-PII display names for live article/comment attribution)
     match /author_profiles/{userId} {
       allow get: if isValidId(userId);
-      allow list: if isValidId(existing().id);
-      allow create, update: if isValidId(userId)
+      // This collection stores only public display names and avatars.
+      allow list: if true;
+      allow create: if isValidId(userId)
         && isSignedIn()
         && (request.auth.uid == userId || isAdmin())
-        && isValidAuthorProfile(incoming(), userId);
+        && isValidAuthorProfile(incoming(), userId)
+        && feedDirtyInSameWrite();
+      allow update: if isValidId(userId)
+        && isSignedIn()
+        && (request.auth.uid == userId || isAdmin())
+        && isValidAuthorProfile(incoming(), userId)
+        && (incoming().diff(existing()).affectedKeys().hasOnly(['updated_at']) || feedDirtyInSameWrite());
       allow delete: if false;
     }
 
@@ -626,10 +683,11 @@ service cloud.firestore {
     // 3. Categories (Dynamic Admin-managed sections)
     match /categories/{categoryId} {
       allow get: if isValidCategoryId(categoryId);
-      allow list: if isValidCategoryId(existing().slug);
-      allow create: if isValidCategoryId(categoryId) && isAdmin() && isValidCategory(incoming(), categoryId);
-      allow update: if isValidCategoryId(categoryId) && isAdmin() && isValidCategory(incoming(), categoryId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sort_order', 'updated_at']);
-      allow delete: if isValidCategoryId(categoryId) && isAdmin();
+      // Categories are public navigation metadata.
+      allow list: if true;
+      allow create: if isValidCategoryId(categoryId) && isAdmin() && isValidCategory(incoming(), categoryId) && feedDirtyInSameWrite();
+      allow update: if isValidCategoryId(categoryId) && isAdmin() && isValidCategory(incoming(), categoryId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'sort_order', 'updated_at']) && feedDirtyInSameWrite();
+      allow delete: if isValidCategoryId(categoryId) && isAdmin() && feedDirtyInSameWrite();
     }
 
     // 4. Articles (4-state lifecycle + 30-day Admin Trash; Staff Writers create/edit; Admin review, priority & revision editing)
@@ -650,6 +708,8 @@ service cloud.firestore {
       allow create: if isValidId(articleId)
         && isSignedIn()
         && isValidArticleShape(incoming(), articleId)
+        && (incoming().status != 'published' || (feedDirtyInSameWrite()
+          && (!exists(feedPath()) || incoming().get('is_deleted', true) == false)))
         && incoming().created_at == request.time
         && (!('is_deleted' in incoming()) || incoming().is_deleted != true)
         && (
@@ -684,9 +744,18 @@ service cloud.firestore {
 
       allow update: if isValidId(articleId)
         && isSignedIn()
-        && isValidArticleUpdate(incoming(), existing(), articleId);
+        && (isValidArticleUpdate(incoming(), existing(), articleId)
+          || (isAdmin() && existing().status == 'published'
+            && !('is_deleted' in existing()) && incoming().is_deleted == false
+            && incoming().diff(existing()).affectedKeys().hasOnly(['is_deleted'])))
+        && ((existing().status != 'published' && incoming().status != 'published')
+          // The live public author directory is the authoritative display name.
+          // The profile write above already invalidates it before snapshot backfill.
+          || incoming().diff(existing()).affectedKeys().hasOnly(['author_name_snapshot', 'row_version', 'updated_at'])
+          || feedDirtyInSameWrite());
 
-      allow delete: if isValidId(articleId) && isAdmin();
+      allow delete: if isValidId(articleId) && isAdmin()
+        && (existing().status != 'published' || feedDirtyInSameWrite());
     }
 
     // 5. Media Assets (Article-scoped attachments: Reporters & Admins can upload/manage)
@@ -700,6 +769,7 @@ service cloud.firestore {
       allow create: if isValidId(mediaId)
         && isStaffWriter()
         && isValidMediaAssetCreate(incoming(), mediaId)
+        && (incoming().is_published == false || feedDirtyInSameWrite())
         && (
           !exists(/databases/$(database)/documents/articles/$(incoming().article_id))
           || get(/databases/$(database)/documents/articles/$(incoming().article_id)).data.author_id == request.auth.uid
@@ -708,6 +778,7 @@ service cloud.firestore {
       allow update: if isValidId(mediaId)
         && isSignedIn()
         && isValidMediaAssetUpdate(incoming(), existing())
+        && ((existing().is_published == false && incoming().is_published == false) || feedDirtyInSameWrite())
         && (
           (
             isStaffWriter()
@@ -723,7 +794,8 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['is_published', 'updated_at'])
           )
         );
-      allow delete: if isValidId(mediaId) && (
+      allow delete: if isValidId(mediaId)
+        && (existing().is_published == false || feedDirtyInSameWrite()) && (
         (
           isStaffWriter()
           && existing().uploaded_by == request.auth.uid
