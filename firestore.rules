@@ -456,12 +456,34 @@ service cloud.firestore {
       );
     }
 
+    // Actions 1 and 3: validate a content save directly, without evaluating
+    // unrelated trash, restore and workflow branches before the content checks.
+    function isValidArticleContentSave(data, old, articleId) {
+      return isValidArticleUpdateHeader(data, old, articleId)
+        && (!('is_deleted' in old) || old.is_deleted != true)
+        && old.status in ['draft', 'pending_review', 'revision_required', 'unpublished', 'published']
+        && data.status == old.status
+        && data.content_version == old.content_version + 1
+        && isArticleContentAffectedOnly(data, old)
+        && (
+          (old.author_id == request.auth.uid
+            && old.status in ['draft', 'revision_required', 'unpublished']
+            && data.priority == 'normal'
+            && (!('published_at' in data) || data.published_at == null)
+            && isStaffWriter())
+          || isAdmin()
+        );
+    }
+
     function isValidArticleUpdate(data, old, articleId) {
       return (old.get('status', '') in ['draft', 'revision_required', 'unpublished']
           && data.get('status', '') == 'pending_review')
         ? (isValidArticleUpdateHeader(data, old, articleId)
           && isValidArticleSubmitDiff(data, old))
-        : isValidNonSubmitArticleUpdate(data, old, articleId);
+        : ((data.get('status', '') == old.get('status', '')
+            && data.get('content_version', 0) != old.get('content_version', 0))
+          ? isValidArticleContentSave(data, old, articleId)
+          : isValidNonSubmitArticleUpdate(data, old, articleId));
     }
 
     function isValidMediaAssetCreate(data, mediaId) {
