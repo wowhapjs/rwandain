@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   limit,
   orderBy,
   query,
@@ -16,6 +17,8 @@ import {
   updateDoc,
   where,
   writeBatch,
+  type Transaction,
+  type WriteBatch,
 } from 'firebase/firestore';
 import { signInWithPopup, signOut } from 'firebase/auth';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase';
@@ -48,6 +51,16 @@ import {
   truncateUtf8,
   utf8ByteLength,
 } from '../utils/formatting';
+
+import { buildFeedPayload, parseFeedPayload, FEED_VERSION, type PublicBundle } from './publicFeed';
+
+// The source write and invalidation must commit atomically. The feed is never
+// used when dirty. A changed generation rejects a concurrent stale rebuild.
+const publicFeedRef = () => doc(db, 'public_feed', 'home');
+function markPublicFeedDirty(writer: Transaction | WriteBatch): void {
+  writer.set(publicFeedRef(), {schema_version: FEED_VERSION, valid: false,
+    generation: makeId('feed'), updated_at: serverTimestamp(), payload: ''}, {merge:true});
+}
 
 export const BOOTSTRAP_ADMIN_EMAILS = [
   'wowhapjs@gmail.com',
@@ -214,47 +227,43 @@ async function writeAuditEvent(params: {
 
 async function setArticleMediaPublishState(articleId: string, isPublished: boolean): Promise<void> {
   try {
-    const q = query(collection(db, 'media_assets'), where('article_id', '==', articleId));
-    const snap = await getDocs(q);
-    if (snap.empty) return;
-    const batch = writeBatch(db);
-    for (const d of snap.docs) {
-      batch.update(d.ref, {
-        is_published: isPublished,
-        updated_at: serverTimestamp(),
-      });
+    const snap = await getDocs(query(collection(db, 'media_assets'), where('article_id', '==', articleId)));
+    const changed = snap.docs.filter(d => d.data().is_published !== isPublished);
+    // Small batches leave room for security-rule document access limits.
+    for (let i = 0; i < changed.length; i += 4) {
+      const batch = writeBatch(db);
+      for (const d of changed.slice(i, i + 4)) batch.update(d.ref, {is_published: isPublished, updated_at: serverTimestamp()});
+      markPublicFeedDirty(batch);
+      await batch.commit();
     }
-    await batch.commit();
   } catch (err) {
     console.warn('Media asset publish flag sync skipped:', err);
   }
 }
 
-async function syncPublicAuthorProfile(
-  userId: string,
-  displayName: string,
-  photoUrl?: string | null
-): Promise<void> {
+async function syncPublicAuthorProfile(userId: string, displayName: string, photoUrl?: string | null): Promise<void> {
   const clean = truncateUtf8(displayName.trim(), 240) || 'User';
   const cleanPhoto = photoUrl ? photoUrl.slice(0, 60000) : null;
   try {
-    await setDoc(doc(db, 'author_profiles', userId), {
-      id: userId,
-      display_name: clean,
-      photo_url: cleanPhoto,
-      updated_at: serverTimestamp(),
+    const ref = doc(db, 'author_profiles', userId);
+    // Avoid an unconditional public profile write/invalidation on every login.
+    await runTransaction(db, async tx => {
+      const old = await tx.get(ref);
+      if (old.exists() && old.data().display_name === clean && (old.data().photo_url || null) === cleanPhoto) return;
+      tx.set(ref, {id:userId, display_name:clean, photo_url:cleanPhoto, updated_at:serverTimestamp()});
+      markPublicFeedDirty(tx);
     });
   } catch (err) {
     console.warn('Public author profile sync skipped:', err);
   }
 }
 
-export async function fetchPublicAuthorDirectory(): Promise<{
+export async function fetchPublicAuthorDirectory(strict = false): Promise<{
   names: Record<string, string>;
   avatars: Record<string, string | null>;
 }> {
   try {
-    const snap = await getDocs(collection(db, 'author_profiles'));
+    const snap = await getDocsFromServer(collection(db, 'author_profiles'));
     const names: Record<string, string> = {};
     const avatars: Record<string, string | null> = {};
     for (const d of snap.docs) {
@@ -268,7 +277,8 @@ export async function fetchPublicAuthorDirectory(): Promise<{
       }
     }
     return { names, avatars };
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     return { names: {}, avatars: {} };
   }
 }
@@ -581,13 +591,10 @@ export async function seedInitialNewsroomIfEmpty(adminUser: UserProfile): Promis
   inFlightSeedPromise = (async () => {
     const catQuery = query(collection(db, 'categories'), limit(1));
     const catSnap = await getDocs(catQuery);
+    if (!catSnap.empty) return false;
 
     const pubQuery = query(collection(db, 'articles'), where('status', '==', 'published'), limit(1));
     const pubSnap = await getDocs(pubQuery);
-
-    if (!catSnap.empty && !pubSnap.empty) {
-      return false;
-    }
 
     const batch = writeBatch(db);
     if (catSnap.empty) {
@@ -617,6 +624,7 @@ export async function seedInitialNewsroomIfEmpty(adminUser: UserProfile): Promis
           body: sanitizeArticleHtml(sample.body),
           author_name_snapshot: sample.author_name_snapshot,
           status: sample.status,
+          is_deleted: false,
           priority: sample.priority,
           headline_promoted_at: sample.priority === 'headline' ? serverTimestamp() : null,
           content_version: sample.content_version,
@@ -636,6 +644,7 @@ export async function seedInitialNewsroomIfEmpty(adminUser: UserProfile): Promis
       }
     }
 
+    markPublicFeedDirty(batch);
     await batch.commit();
     return true;
   })().finally(() => {
@@ -649,9 +658,9 @@ export async function seedInitialNewsroomIfEmpty(adminUser: UserProfile): Promis
 // Public Queries (Published Only) & Comments
 // ---------------------------------------------------------------------------
 
-export async function fetchCategories(): Promise<Category[]> {
+export async function fetchCategories(strict = false): Promise<Category[]> {
   try {
-    const snap = await getDocs(collection(db, 'categories'));
+    const snap = await getDocsFromServer(collection(db, 'categories'));
     if (snap.empty) {
       setDynamicCategories(INITIAL_CATEGORIES);
       return [...INITIAL_CATEGORIES];
@@ -670,26 +679,24 @@ export async function fetchCategories(): Promise<Category[]> {
       .sort((a, b) => a.sort_order - b.sort_order || a.name.localeCompare(b.name));
     setDynamicCategories(items);
     return items;
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     setDynamicCategories(INITIAL_CATEGORIES);
     return [...INITIAL_CATEGORIES];
   }
 }
 
-export async function fetchPublishedArticles(): Promise<{ articles: Article[]; fromSeedFallback: boolean }> {
+export async function fetchPublishedArticles(strict = false, preMigration = false): Promise<{ articles: Article[]; fromSeedFallback: boolean }> {
   try {
+    const read = getDocsFromServer;
     const q = query(
       collection(db, 'articles'),
       where('status', '==', 'published'),
+      ...(preMigration ? [] : [where('is_deleted', '==', false)]),
       limit(120)
     );
-    const snap = await getDocs(q);
-    if (snap.empty) {
-      return {
-        articles: SAMPLE_ARTICLES.filter((a) => a.status === 'published' && !a.is_deleted),
-        fromSeedFallback: true,
-      };
-    }
+    const snap = await read(q);
+    if (snap.empty) return {articles: [], fromSeedFallback: false};
     const list = snap.docs
       .map((d) => mapArticleDoc(d.id, d.data() as Record<string, unknown>))
       .filter((a) => !a.is_deleted)
@@ -720,7 +727,7 @@ export async function fetchPublishedArticles(): Promise<{ articles: Article[]; f
     for (let i = 0; i < ids.length; i += 10) {
       const chunk = ids.slice(i, i + 10);
       try {
-        const snap = await getDocs(query(collection(db, 'media_assets'),
+        const snap = await read(query(collection(db, 'media_assets'),
           where('is_published', '==', true), where(documentId(), 'in', chunk)));
         for (const d of snap.docs) assetsById.set(d.id, mapMediaDoc(d.id, d.data()));
       } catch (err) {
@@ -730,14 +737,14 @@ export async function fetchPublishedArticles(): Promise<{ articles: Article[]; f
           for (const [articleId, mediaId] of references) {
             if (chunk.includes(mediaId)) fallbackArticles.add(articleId);
           }
-        }
+        } else if (strict) throw err;
       }
     }
     const fallbackByArticle = new Map<string, MediaAsset[]>();
     const fallbackIds = [...fallbackArticles];
     for (let i = 0; i < fallbackIds.length; i += 10) {
       try {
-        const snap = await getDocs(query(collection(db, 'media_assets'),
+        const snap = await read(query(collection(db, 'media_assets'),
           where('is_published', '==', true), where('article_id', 'in', fallbackIds.slice(i, i + 10))));
         for (const d of snap.docs) {
           const asset = mapMediaDoc(d.id, d.data());
@@ -745,7 +752,7 @@ export async function fetchPublishedArticles(): Promise<{ articles: Article[]; f
           group.push(asset);
           fallbackByArticle.set(asset.article_id, group);
         }
-      } catch { /* Thumbnails are optional; article list remains usable. */ }
+      } catch (err) { if (strict) throw err; /* Legacy reader can omit a thumbnail. */ }
     }
     for (const art of list) {
       const id = references.get(art.id);
@@ -763,23 +770,126 @@ export async function fetchPublishedArticles(): Promise<{ articles: Article[]; f
   }
 }
 
+async function readPublicSources(strict: boolean, preMigration = false): Promise<PublicBundle> {
+  const [categories, result, directory] = await Promise.all([
+    fetchCategories(strict), fetchPublishedArticles(strict, preMigration), fetchPublicAuthorDirectory(strict),
+  ]);
+  return { categories, articles: result.articles, ...directory, source: 'legacy' };
+}
+
+export async function fetchPublicBundle(): Promise<PublicBundle> {
+  let preMigration = true;
+  try {
+    const snap = await getDocFromServer(publicFeedRef());
+    const data = snap.data();
+    preMigration = data?.normalized !== true;
+    if (data?.schema_version === FEED_VERSION && data.valid === true && data.normalized === true) {
+      const parsed = parseFeedPayload(data.payload);
+      if (parsed) { setDynamicCategories(parsed.categories); return parsed; }
+    }
+  } catch (error) {
+    // Older deployed rules may deny the new collection before activation.
+    // Do not amplify quota/network failures by fanning out into legacy queries.
+    if ((error as {code?:string})?.code !== 'permission-denied') throw error;
+  }
+  return readPublicSources(false, preMigration);
+}
+
+let feedBuild: { uid: string; promise: Promise<PublicBundle> } | null = null;
+export async function rebuildPublicFeed(admin: UserProfile, force = true): Promise<PublicBundle> {
+  if (admin.role !== 'admin' || !admin.is_active || auth.currentUser?.uid !== admin.id) throw new Error('Active admin required.');
+  if (feedBuild?.uid === admin.id) return feedBuild.promise;
+  const promise = (async () => {
+    const ref = publicFeedRef();
+    let initial = await getDocFromServer(ref);
+    if (!initial.exists()) {
+      await runTransaction(db, async tx => {
+        const current = await tx.get(ref);
+        if (!current.exists()) markPublicFeedDirty(tx);
+      });
+      initial = await getDocFromServer(ref);
+    }
+    if (initial.data()?.normalized !== true) {
+      // One-time migration: public list queries must prove is_deleted == false.
+      // Legacy published articles often omit this field. Do not alter content,
+      // timestamps or revision counters; re-check each source in a transaction.
+      const published = await getDocsFromServer(query(collection(db, 'articles'), where('status','==','published')));
+      for (const item of published.docs.filter(d => !Object.prototype.hasOwnProperty.call(d.data(),'is_deleted'))) {
+        await runTransaction(db, async tx => {
+          const latest = await tx.get(item.ref);
+          if (latest.exists() && latest.data().status === 'published' && !Object.prototype.hasOwnProperty.call(latest.data(),'is_deleted')) {
+            tx.update(item.ref, {is_deleted:false});
+            markPublicFeedDirty(tx);
+          }
+        });
+      }
+      // Persist completion separately from payload creation so an oversized or
+      // failed payload still falls back to the safe, normalized public query.
+      await runTransaction(db, async tx => {
+        const current = await tx.get(ref);
+        if (!current.exists()) throw new Error('Public feed metadata is missing.');
+        if (current.data().normalized !== true) {
+          tx.set(ref, {schema_version:FEED_VERSION, valid:false, normalized:true,
+            generation:makeId('feed'), updated_at:serverTimestamp(), payload:''});
+        }
+      });
+      initial = await getDocFromServer(ref);
+    }
+    const before = initial.data();
+    if (!before || typeof before.generation !== 'string') throw new Error('Invalid public feed generation.');
+    if (!force && before.valid === true && before.schema_version === FEED_VERSION) {
+      const cached = parseFeedPayload(before.payload);
+      if (cached) {setDynamicCategories(cached.categories); return cached;}
+    }
+    const sources = await readPublicSources(true);
+    const payload = await buildFeedPayload(sources);
+    const parsed = parseFeedPayload(payload);
+    if (!parsed) throw new Error('Invalid public feed payload.');
+    await runTransaction(db, async tx => {
+      const current = await tx.get(ref);
+      if (auth.currentUser?.uid !== admin.id || !current.exists() || current.data().generation !== before.generation) {
+        throw new Error('Public data changed during rebuild. Refresh the feed again.');
+      }
+      tx.set(ref, {schema_version:FEED_VERSION, valid:true, normalized:true, generation:before.generation,
+        updated_at:serverTimestamp(), payload});
+    });
+    setDynamicCategories(parsed.categories);
+    return parsed;
+  })().finally(() => { if (feedBuild?.promise === promise) feedBuild = null; });
+  feedBuild = {uid:admin.id,promise};
+  return promise;
+}
+
+// Summaries and old tabs must never substitute for a fresh published article.
+export async function fetchPublishedArticleById(id: string): Promise<Article | null> {
+  try {
+    const snap = await getDocFromServer(doc(db, 'articles', id));
+    if (!snap.exists()) return null;
+    const article = mapArticleDoc(snap.id, snap.data());
+    return article.status === 'published' && !article.is_deleted ? article : null;
+  } catch (error) {
+    if ((error as {code?:string})?.code === 'permission-denied') return null;
+    throw error;
+  }
+}
+
 export async function fetchPublishedArticleBySlug(slug: string): Promise<Article | null> {
   try {
     const q = query(
       collection(db, 'articles'),
       where('status', '==', 'published'),
+      where('is_deleted', '==', false),
       where('slug', '==', slug),
       limit(1)
     );
-    const snap = await getDocs(q);
+    const snap = await getDocsFromServer(q);
     if (!snap.empty) {
       const d = snap.docs[0];
       const mapped = mapArticleDoc(d.id, d.data() as Record<string, unknown>);
       if (mapped.is_deleted) return null;
       return mapped;
     }
-    const fallback = SAMPLE_ARTICLES.find((a) => a.status === 'published' && !a.is_deleted && a.slug === slug);
-    return fallback || null;
+    return null;
   } catch (err) {
     handleFirestoreError(err, OperationType.GET, `articles/slug/${slug}`);
   }
@@ -1077,6 +1187,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
       body: storedBody,
       author_name_snapshot: safeAuthorSnap,
       status: 'draft',
+      is_deleted: false,
       priority: 'normal',
       headline_promoted_at: null,
       content_version: 1,
@@ -1176,6 +1287,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
       };
 
       tx.update(articleRef, updateFields);
+      if (wasPublished) markPublicFeedDirty(tx);
     });
 
     if (wasPublished) {
@@ -1295,6 +1407,7 @@ export async function submitReporterArticle(
       body: storedBody,
       author_name_snapshot: safeAuthorSnap,
       status: 'pending_review',
+      is_deleted: false,
       priority: 'normal',
       headline_promoted_at: null,
       content_version: 1,
@@ -1556,7 +1669,13 @@ export async function saveYouTubeMediaAssetRecord(params: {
 
 export async function removeMediaAssetRecord(mediaId: string): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'media_assets', mediaId));
+    await runTransaction(db, async tx => {
+      const ref = doc(db, 'media_assets', mediaId);
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return;
+      if (snap.data().is_published === true) markPublicFeedDirty(tx);
+      tx.delete(ref);
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `media_assets/${mediaId}`);
   }
@@ -1653,6 +1772,7 @@ export async function adminSetArticlePriority(
       if (hasValidRowVer && rawData.row_version !== expectedRowVersion) {
         throw new Error('CONFLICT: Article has changed. Refresh and review again.');
       }
+      if (existing.status === 'published') markPublicFeedDirty(tx);
       tx.update(ref, {
         priority,
         headline_promoted_at: priority === 'headline' ? serverTimestamp() : null,
@@ -1717,8 +1837,10 @@ export async function adminApproveAndPublish(
         throw new Error('CONFLICT: Content changed since review. Open Review Article again.');
       }
 
+      markPublicFeedDirty(tx);
       tx.update(ref, {
         status: 'published',
+        is_deleted: false,
         priority,
         headline_promoted_at: priority === 'headline' ? serverTimestamp() : null,
         last_reviewed_version: rawContentVer,
@@ -1773,12 +1895,13 @@ export async function adminBulkApprove(
   publishedCount: number;
   failedItems: { id: string; headline: string; reason: string }[];
 }> {
+  if (adminUser.role !== 'admin' || !adminUser.is_active || auth.currentUser?.uid !== adminUser.id) throw new Error('Active admin required.');
   let publishedCount = 0;
   const failedItems: { id: string; headline: string; reason: string }[] = [];
 
-  for (const art of articles) {
+  for (const art of new Map(articles.map(a => [a.id,a])).values()) {
     const revVer = reviewedVersions[art.id] || 0;
-    if (art.status !== 'pending_review') {
+    if (art.status !== 'pending_review' || art.is_deleted) {
       failedItems.push({ id: art.id, headline: art.headline, reason: 'Not pending review' });
       continue;
     }
@@ -1911,6 +2034,7 @@ export async function adminUnpublishArticle(
         throw new Error('CONFLICT: Article has changed. Refresh and review again.');
       }
 
+      markPublicFeedDirty(tx);
       tx.update(ref, {
         status: 'unpublished',
         priority: 'normal',
@@ -1976,6 +2100,7 @@ export async function adminMoveArticleToTrash(
       oldStatus = existing.status;
       oldPriority = existing.priority;
 
+      if (existing.status === 'published') markPublicFeedDirty(tx);
       tx.update(ref, {
         is_deleted: true,
         deleted_at: serverTimestamp(),
@@ -2095,11 +2220,12 @@ export async function adminPermanentlyDeleteArticle(
       ref,
     ];
 
+    const publicMediaPaths = new Set(mediaSnap.docs.filter(d => d.data().is_published === true).map(d => d.ref.path));
     for (let i = 0; i < deleteRefs.length; i += 400) {
       const batch = writeBatch(db);
-      for (const r of deleteRefs.slice(i, i + 400)) {
-        batch.delete(r);
-      }
+      const chunk = deleteRefs.slice(i, i + 400);
+      for (const r of chunk) batch.delete(r);
+      if (chunk.some(r => publicMediaPaths.has(r.path))) markPublicFeedDirty(batch);
       await batch.commit();
     }
 
@@ -2293,6 +2419,7 @@ export async function adminSaveCategoryOrder(
         { merge: false }
       );
     }
+    markPublicFeedDirty(batch);
     await batch.commit();
     await writeAuditEvent({
       actor_id: adminUser.id,
@@ -2343,13 +2470,16 @@ export async function adminCreateCategory(
     existingCategories.reduce((max, c) => Math.max(max, c.sort_order), 0) + 1;
 
   try {
-    await setDoc(doc(db, 'categories', slug), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'categories', slug), {
       id: slug,
       name: cleanName,
       slug,
       sort_order: Math.min(100, nextOrder),
       updated_at: serverTimestamp(),
     });
+    markPublicFeedDirty(batch);
+    await batch.commit();
     await writeAuditEvent({
       actor_id: adminUser.id,
       action: 'create_category',
@@ -2383,22 +2513,23 @@ export async function adminDeleteCategory(
   }
 
   try {
-    await deleteDoc(doc(db, 'categories', categoryId));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'categories', categoryId));
 
     const remaining = existingCategories
       .filter((c) => c.id !== categoryId)
       .sort((a, b) => a.sort_order - b.sort_order);
 
     if (remaining.length > 0) {
-      const batch = writeBatch(db);
       remaining.forEach((cat, idx) => {
         batch.update(doc(db, 'categories', cat.id), {
           sort_order: idx + 1,
           updated_at: serverTimestamp(),
         });
       });
-      await batch.commit();
     }
+    markPublicFeedDirty(batch);
+    await batch.commit();
 
     await writeAuditEvent({
       actor_id: adminUser.id,

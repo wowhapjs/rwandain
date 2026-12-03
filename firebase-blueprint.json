@@ -1,5 +1,19 @@
 {
   "entities": {
+    "PublicFeed": {
+      "title": "PublicFeed",
+      "description": "Derived public catalog. Dirty documents have an empty payload; a trusted active admin rebuilds the feed from published source documents.",
+      "type": "object",
+      "properties": {
+        "schema_version": { "type": "integer", "enum": [1] },
+        "valid": { "type": "boolean" },
+        "generation": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updated_at": { "type": "string", "format": "date-time" },
+        "payload": { "type": "string", "maxLength": 750000 },
+        "normalized": { "type": "boolean" }
+      },
+      "required": ["schema_version", "valid", "generation", "updated_at", "payload"]
+    },
     "User": {
       "title": "User",
       "description": "Staff or registered reader account with server-enforced role and active status.",
@@ -232,6 +246,10 @@
     }
   },
   "firestore": {
+    "/public_feed/home": {
+      "schema": { "$ref": "#/entities/PublicFeed" },
+      "description": "Public one-document read projection; same-commit invalidation prevents stale published data. No draft or private CMS payloads."
+    },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/User" },
       "description": "User identity and role registry. PII restricted to owner and admins."

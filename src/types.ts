@@ -68,6 +68,9 @@ export interface Article {
   headline: string;
   subtitle?: string | null;
   body: string;
+  // Public feed summaries carry searchable text; fetch source document for detail.
+  feed_summary?: boolean;
+  search_text?: string;
   author_name_snapshot: string;
   status: ArticleStatus;
   priority: ArticlePriority;

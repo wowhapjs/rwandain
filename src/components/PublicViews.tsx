@@ -865,7 +865,7 @@ export function SearchResultsView({
         resolveAuthorName(art.author_id, art.author_name_snapshot, authorNames, currentUser, art.id),
         getCategoryLabel(art.category_id, categories),
         art.keywords.join(' '),
-        stripHtmlToText(art.body),
+        art.search_text ?? stripHtmlToText(art.body),
       ]
         .join(' ')
         .toLowerCase();

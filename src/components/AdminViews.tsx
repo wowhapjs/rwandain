@@ -130,7 +130,21 @@ function SimpleDonut({
 // P06: Admin Dashboard View
 // ---------------------------------------------------------------------------
 
-interface AdminDashboardViewProps {
+type FeedControlProps = {
+  feedState: 'unknown' | 'building' | 'ready' | 'fallback';
+  feedError: string | null;
+  onRebuildFeed: () => void;
+};
+function FeedControl({feedState, feedError, onRebuildFeed}: FeedControlProps) {
+  const status = {unknown:'Not checked', building:'Rebuilding…', ready:'Ready · 1 document per public load', fallback:'Legacy reader active'}[feedState];
+  return <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 bg-white p-3 text-xs">
+    <div className="min-w-0"><strong className="text-[#202B33]">Public feed</strong><span className="ml-2 text-gray-600">{status}</span>
+      {feedError && <p role="alert" className="text-red-700 mt-1 break-words">{feedError}</p>}</div>
+    <button type="button" onClick={onRebuildFeed} disabled={feedState === 'building'} className="min-h-[40px] px-3 rounded-lg border border-gray-300 font-semibold disabled:opacity-50">Rebuild public feed</button>
+  </div>;
+}
+
+interface AdminDashboardViewProps extends FeedControlProps {
   articles: Article[];
   users: UserProfile[];
   categories?: Category[];
@@ -139,6 +153,8 @@ interface AdminDashboardViewProps {
   currentUser?: UserProfile | null;
   analytics: AnalyticsSummary | null;
   analyticsError: boolean;
+  analyticsLoading: boolean;
+  onLoadAnalytics: () => void;
   loading: boolean;
   onRefresh: () => void;
   onJumpToApproval: (
@@ -156,12 +172,12 @@ export function AdminDashboardView({
   authorAvatars,
   currentUser,
   analytics,
-  analyticsError,
+  analyticsError, analyticsLoading, onLoadAnalytics,
   loading,
   onRefresh,
   onJumpToApproval,
   onReviewArticle,
-  onNavigatePage,
+  onNavigatePage, feedState, feedError, onRebuildFeed,
 }: AdminDashboardViewProps) {
   const activeArticles = useMemo(() => articles.filter((a) => !a.is_deleted), [articles]);
 
@@ -220,6 +236,8 @@ export function AdminDashboardView({
           <span>Refresh Data</span>
         </button>
       </div>
+
+      <FeedControl {...{feedState, feedError, onRebuildFeed}} />
 
       {/* Hero Total Articles Card (#EFB927) + KPI Breakdown */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
@@ -399,12 +417,17 @@ export function AdminDashboardView({
         )}
       </section>
 
-      {/* Analytics Section (Isolated Error Fallback X12) */}
+      {/* Analytics is opt-in because exact audience statistics scan raw events. */}
+      <div className="flex flex-wrap justify-between items-center gap-2">
+        <div><h3 className="text-base font-extrabold text-[#202B33]">Audience analytics</h3>
+          <p className="text-xs text-gray-500">Load exact 7-day statistics only when needed. Results are cached for 10 minutes.</p></div>
+        <button type="button" disabled={analyticsLoading} onClick={onLoadAnalytics} className="min-h-[40px] px-3 border border-gray-300 rounded-lg text-xs font-semibold disabled:opacity-50">{analyticsLoading ? 'Loading…' : analytics ? 'Refresh analytics' : 'Load analytics'}</button>
+      </div>
       {analyticsError || !analytics ? (
         <div className="bg-white border border-gray-200 rounded-2xl p-6 text-center space-y-2">
-          <p className="text-sm font-bold text-[#202B33]">Analytics unavailable.</p>
+          <p className="text-sm font-bold text-[#202B33]">{analyticsLoading ? 'Loading analytics…' : analyticsError ? 'Analytics unavailable.' : 'Analytics not loaded.'}</p>
           <p className="text-xs text-gray-500">
-            Editorial publishing and approvals continue normally. Try refreshing shortly.
+            {analyticsError ? 'Editorial publishing continues normally. Retry analytics separately.' : 'Publishing and approvals do not need a visit-event scan.'}
           </p>
         </div>
       ) : (
@@ -510,7 +533,7 @@ export function AdminDashboardView({
 // P05: Article Approval View
 // ---------------------------------------------------------------------------
 
-interface ArticleApprovalViewProps {
+interface ArticleApprovalViewProps extends FeedControlProps {
   articles: Article[];
   categories?: Category[];
   authorNames?: Record<string, string>;
@@ -564,7 +587,7 @@ export function ArticleApprovalView({
   onQuickRepublish,
   onMoveToTrash,
   onRestoreFromTrash,
-  onPermanentDelete,
+  onPermanentDelete, feedState, feedError, onRebuildFeed,
 }: ArticleApprovalViewProps) {
   const [bulkModalOpen, setBulkModalOpen] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -605,30 +628,36 @@ export function ArticleApprovalView({
   const safePage = Math.min(page, totalPages);
   const pageItems = filtered.slice((safePage - 1) * pageSize, safePage * pageSize);
 
-  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
-  const selectedArticles = useMemo(
-    () => activeArticles.filter((a) => selectedSet.has(a.id)),
-    [activeArticles, selectedSet]
-  );
+  const eligibleArticles = useMemo(() => activeArticles.filter(a => a.status === 'pending_review' && reviewedVersions[a.id] === a.content_version), [activeArticles, reviewedVersions]);
+  const eligibleIds = new Set(eligibleArticles.map(a => a.id));
+  const selectedSet = new Set(selectedIds.filter(id => eligibleIds.has(id)));
+  const selectedArticles = eligibleArticles.filter(a => selectedSet.has(a.id));
+  const eligiblePageIds = pageItems.filter(a => eligibleIds.has(a.id)).map(a => a.id);
+  const pageAllSelected = eligiblePageIds.length > 0 && eligiblePageIds.every(id => selectedSet.has(id));
+  const pendingCount = activeArticles.filter(a => a.status === 'pending_review').length;
 
   const toggleSelect = (art: Article) => {
-    const isReviewed = reviewedVersions[art.id] === art.content_version;
-    if (art.status !== 'pending_review' || !isReviewed) return;
-    if (selectedSet.has(art.id)) {
-      onChangeSelectedIds(selectedIds.filter((id) => id !== art.id));
-    } else {
-      onChangeSelectedIds([...selectedIds, art.id]);
-    }
+    if (bulkBusy || !eligibleIds.has(art.id)) return;
+    onChangeSelectedIds(selectedSet.has(art.id) ? [...selectedSet].filter(id => id !== art.id) : [...selectedSet, art.id]);
   };
-
+  const togglePage = () => {
+    if (bulkBusy) return;
+    onChangeSelectedIds(pageAllSelected ? [...selectedSet].filter(id => !eligiblePageIds.includes(id)) : [...new Set([...selectedSet, ...eligiblePageIds])]);
+  };
   const handleConfirmBulk = async () => {
+    if (bulkBusy || !selectedArticles.length) return;
     setBulkBusy(true);
     setActionError(null);
-    const result = await onBulkApprove(selectedArticles);
-    setBulkBusy(false);
-    setBulkModalOpen(false);
-    setBulkSummary(result);
-    onChangeSelectedIds([]);
+    try {
+      const result = await onBulkApprove(selectedArticles);
+      setBulkModalOpen(false);
+      setBulkSummary(result);
+      // Preserve failures for review/retry, never retain successfully published IDs.
+      onChangeSelectedIds(result.failedItems.map(item => item.id));
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : 'Bulk publishing failed. Refresh before retrying.');
+      setBulkModalOpen(false);
+    } finally { setBulkBusy(false); }
   };
 
   const tabs: {
@@ -681,18 +710,20 @@ export function ArticleApprovalView({
             <span>Refresh</span>
           </button>
 
-          {activeTab === 'pending_review' && selectedArticles.length > 0 && (
+          {activeTab === 'pending_review' && (
             <button
               type="button"
               onClick={() => setBulkModalOpen(true)}
-              className="min-h-[40px] px-4 rounded-lg bg-[#439839] text-white text-xs font-bold"
+              disabled={!selectedArticles.length || loading || bulkBusy || feedState === 'building'}
+              className="min-h-[40px] px-4 rounded-lg bg-[#439839] text-white text-xs font-bold disabled:opacity-40"
             >
-              Approve Selected ({selectedArticles.length})
+              Publish Selected ({selectedArticles.length})
             </button>
           )}
         </div>
       </div>
 
+      <FeedControl {...{feedState, feedError, onRebuildFeed}} />
       {/* Status Tabs */}
       <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
         {tabs.map((t) => {
@@ -702,6 +733,7 @@ export function ArticleApprovalView({
               key={t.id}
               type="button"
               onClick={() => onChangeTab(t.id)}
+              disabled={bulkBusy}
               className={`shrink-0 min-h-[38px] px-3 rounded-lg text-xs font-semibold border tabular-nums inline-flex items-center gap-1.5 ${
                 active
                   ? t.id === 'trash'
@@ -719,6 +751,22 @@ export function ArticleApprovalView({
         })}
       </div>
 
+      {activeTab === 'pending_review' && (
+        <div className="rounded-xl border border-gray-200 bg-white p-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label className="inline-flex items-center gap-2 font-semibold min-h-[40px]">
+              <input type="checkbox" checked={pageAllSelected} disabled={!eligiblePageIds.length || bulkBusy || loading}
+                ref={el => { if (el) el.indeterminate = !pageAllSelected && eligiblePageIds.some(id => selectedSet.has(id)); }}
+                onChange={togglePage} className="w-4 h-4 accent-[#439839]" />
+              Select this page ({eligiblePageIds.length})
+            </label>
+            <button type="button" disabled={!eligibleArticles.length || bulkBusy || loading} onClick={() => onChangeSelectedIds(eligibleArticles.map(a => a.id))} className="min-h-[40px] px-3 border rounded-lg font-semibold disabled:opacity-40">Select all reviewed ({eligibleArticles.length})</button>
+            <button type="button" disabled={!selectedArticles.length || bulkBusy} onClick={() => onChangeSelectedIds([])} className="min-h-[40px] px-3 border rounded-lg disabled:opacity-40">Clear</button>
+            <span className="ml-auto font-bold text-[#202B33]">{selectedArticles.length} selected</span>
+          </div>
+          <p className="text-xs text-gray-500">{eligibleArticles.length} ready to publish · {pendingCount - eligibleArticles.length} need latest-version review. Selection is preserved across pages.</p>
+        </div>
+      )}
       {activeTab === 'trash' && (
         <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
           <span>
@@ -774,7 +822,8 @@ export function ArticleApprovalView({
                     <input
                       type="checkbox"
                       checked={selectedSet.has(art.id)}
-                      disabled={!canBulkSelect}
+                      disabled={!canBulkSelect || bulkBusy || loading}
+                      aria-label={`Select ${art.headline || 'untitled article'} for publishing`}
                       onChange={() => toggleSelect(art)}
                       title={
                         canBulkSelect
@@ -1037,11 +1086,14 @@ export function ArticleApprovalView({
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-xl">
             <h3 className="text-base font-bold text-[#202B33]">
-              Bulk Approve {selectedArticles.length} Articles?
+              Publish {selectedArticles.length} Selected Articles?
             </h3>
             <p className="text-sm text-gray-600">
-              All selected reviewed articles will be published immediately with their current priority.
+              Each selected reviewed article is published with its current priority and checked for version conflicts. The public feed is rebuilt once after the batch.
             </p>
+            <div className="max-h-48 overflow-y-auto rounded-lg border border-gray-200 p-2 space-y-1 text-xs">
+              {selectedArticles.map(a => <div key={a.id} className="flex justify-between gap-2"><span className="break-words">{a.headline || '(Untitled)'}</span><span className="shrink-0 text-gray-500">v{a.content_version} · {getPriorityLabel(a.priority)}</span></div>)}
+            </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -1054,7 +1106,7 @@ export function ArticleApprovalView({
               <button
                 type="button"
                 onClick={handleConfirmBulk}
-                disabled={bulkBusy}
+                disabled={bulkBusy || !selectedArticles.length || loading || feedState === 'building'}
                 className="min-h-[42px] px-4 rounded-lg bg-[#439839] text-white text-sm font-bold disabled:opacity-60"
               >
                 {bulkBusy ? 'Publishing...' : 'Publish Selected'}
