@@ -1,6 +1,8 @@
-import React, { useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Image as ImageIcon, PlaySquare, X } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { ChevronRight, ImagePlus, Image as ImageIcon, PlaySquare, X } from 'lucide-react';
 import { MediaAlignment, MediaAsset } from '../types';
+import { computeDrawerViewport } from '../utils/editorMedia';
 
 function AlignIcon({
   align,
@@ -54,6 +56,7 @@ interface MediaDrawerProps {
   assets: MediaAsset[];
   selectedMediaId: string | null;
   coverImageUrl: string;
+  coverMediaId: string | null;
   uploadState: 'idle' | 'uploading' | 'ready' | 'failed';
   uploadProgress: number;
   uploadError?: string | null;
@@ -65,7 +68,6 @@ interface MediaDrawerProps {
   onUploadFiles: (files: FileList) => Promise<void>;
   onAddYouTubeUrl: (url: string) => Promise<void>;
   onInsertMedia: (asset: MediaAsset, align: MediaAlignment) => void;
-  onSetCoverPhoto: (asset: MediaAsset) => void;
   onDeleteAttachment: (asset: MediaAsset) => Promise<void>;
 }
 
@@ -75,6 +77,7 @@ export function MediaDrawer({
   assets,
   selectedMediaId,
   coverImageUrl,
+  coverMediaId,
   uploadState,
   uploadProgress,
   uploadError,
@@ -86,7 +89,6 @@ export function MediaDrawer({
   onUploadFiles,
   onAddYouTubeUrl,
   onInsertMedia,
-  onSetCoverPhoto,
   onDeleteAttachment,
 }: MediaDrawerProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -94,6 +96,15 @@ export function MediaDrawer({
   const [ytError, setYtError] = useState<string | null>(null);
   const [ytBusy, setYtBusy] = useState(false);
 
+  const [viewport, setViewport] = useState({top:56,height:0,right:0});
+  useEffect(()=>{
+    const vv=window.visualViewport;
+    const update=()=>{
+      setViewport(computeDrawerViewport(window.innerWidth,window.innerHeight,vv??null));
+    };
+    update();vv?.addEventListener('resize',update);vv?.addEventListener('scroll',update);window.addEventListener('resize',update);window.addEventListener('scroll',update,{passive:true});
+    return()=>{vv?.removeEventListener('resize',update);vv?.removeEventListener('scroll',update);window.removeEventListener('resize',update);window.removeEventListener('scroll',update);};
+  },[]);
   const photoAssets = assets.filter((a) => a.kind !== 'video' && a.mime_type !== 'video/youtube');
   const videoAssets = assets.filter((a) => a.kind === 'video' || a.mime_type === 'video/youtube');
   const visibleAssets = tab === 'photos' ? photoAssets : videoAssets;
@@ -115,10 +126,11 @@ export function MediaDrawer({
     }
   };
 
-  return (
+  return createPortal(
     <div
+      style={{top:viewport.top,height:viewport.height||'calc(100dvh - 112px)',right:viewport.right}}
       data-no-swipe="true"
-      className={`fixed top-14 bottom-14 right-0 z-30 flex items-start pointer-events-none transition-transform duration-200 ease-out ${
+      className={`fixed z-30 flex items-center pointer-events-none transition-transform duration-200 ease-out ${
         open ? 'translate-x-0' : 'translate-x-[300px]'
       }`}
     >
@@ -132,10 +144,10 @@ export function MediaDrawer({
         onClick={onToggleOpen}
         aria-label={open ? 'Close media drawer' : 'Open media drawer'}
         aria-expanded={open}
-        className="pointer-events-auto mt-10 min-w-[44px] min-h-[44px] flex items-center justify-end focus:outline-none"
+        className="pointer-events-auto min-w-[44px] min-h-[44px] flex items-center justify-end focus:outline-none"
       >
-        <span className="w-[28px] h-[32px] bg-[#5684FF] text-white rounded-l-md shadow-md flex items-center justify-center">
-          {open ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+        <span className="w-[40px] h-[44px] bg-[#5684FF] text-white rounded-l-md shadow-md flex items-center justify-center">
+          {open ? <ChevronRight className="w-4 h-4" /> : <ImagePlus className="w-5 h-5" />}
         </span>
       </button>
 
@@ -281,7 +293,7 @@ export function MediaDrawer({
                   const isSelected = selectedMediaId === asset.id;
                   const isPhoto = asset.kind !== 'video' && asset.mime_type !== 'video/youtube';
                   const thumb = isPhoto ? asset.data_url : asset.thumbnail_url;
-                  const isCover = isPhoto && Boolean(asset.data_url && coverImageUrl === asset.data_url);
+                  const isCover = isPhoto && (coverMediaId ? coverMediaId === asset.id : Boolean(asset.data_url && coverImageUrl === asset.data_url));
 
                   return (
                     <div
@@ -290,7 +302,10 @@ export function MediaDrawer({
                         e.preventDefault();
                         onCaptureCursor();
                       }}
-                      onClick={() => onSelectCard(asset.id)}
+                      role="button" tabIndex={locked ? -1 : 0}
+                      aria-label={isPhoto ? `Select photo ${asset.alt_text || asset.id} as cover` : `Select video ${asset.id}`}
+                      onKeyDown={e=>{if(!locked && e.target===e.currentTarget && (e.key==='Enter'||e.key===' ')){e.preventDefault();onSelectCard(asset.id);}}}
+                      onClick={() => {if(!locked)onSelectCard(asset.id);}}
                       className={`relative w-[80px] h-[84px] rounded-md overflow-hidden bg-white border-2 transition-colors flex flex-col cursor-pointer ${
                         isSelected ? 'border-[#5A78F0]' : 'border-gray-200 hover:border-[#5A78F0]/60'
                       }`}
@@ -310,23 +325,8 @@ export function MediaDrawer({
                           </div>
                         )}
 
-                        {isPhoto && !locked && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onSelectCard(asset.id);
-                              onSetCoverPhoto(asset);
-                            }}
-                            title="Set as article cover image"
-                            className={`absolute top-0.5 left-0.5 px-1.5 py-0.5 text-[9px] font-extrabold leading-none rounded-xs shadow-xs transition-colors ${
-                              isCover
-                                ? 'bg-[#5684FF] text-white'
-                                : 'bg-black/75 text-white hover:bg-[#5684FF]'
-                            }`}
-                          >
-                            {isCover ? 'Cover ✓' : 'Set Cover'}
-                          </button>
+                        {isCover && (
+                          <span className="absolute top-0.5 left-0.5 px-1.5 py-0.5 text-[9px] font-extrabold rounded-sm bg-[#5684FF] text-white">Cover ✓</span>
                         )}
 
                         {!locked && !asset.is_published && (isSelected || !isPhoto) && (
@@ -358,7 +358,6 @@ export function MediaDrawer({
                             }}
                             onClick={(e) => {
                               e.stopPropagation();
-                              onSelectCard(asset.id);
                               onInsertMedia(asset, align);
                             }}
                             className="h-[28px] flex items-center justify-center bg-white hover:bg-blue-50 active:bg-blue-100 disabled:opacity-40"
@@ -378,6 +377,7 @@ export function MediaDrawer({
           </div>
         </div>
       </aside>
-    </div>
+    </div>,
+    document.body
   );
 }

@@ -140,7 +140,7 @@ function articleToDraft(art: Article, mediaAssets: MediaAsset[] = []): EditorDra
     featured_image_caption: art.featured_image_caption || '',
     featured_image_credit: art.featured_image_credit || '',
     featured_image_alt: art.featured_image_alt || '',
-    featured_media_id: null,
+    featured_media_id: mediaAssets.find(a => !!a.data_url && a.data_url === art.featured_image_url)?.id || null,
     mediaAssets,
     selectedMediaId: null,
     drawerOpen: false,
@@ -1290,11 +1290,15 @@ export default function App() {
 
         uploaded.push(record);
 
-        // Add card to Media Drawer ONLY (do NOT auto-insert into body or auto-overwrite cover)
+        // Preserve an existing cover; select the first successful photo only when none exists.
         updateDraft(key, (prev) => ({
           ...prev,
           mediaAssets: [...prev.mediaAssets, record],
-          selectedMediaId: record.id,
+          ...(!prev.featured_image_url ? {
+            selectedMediaId: record.id, featured_media_id: record.id,
+            featured_image_url: record.data_url || '', featured_image_caption: record.caption || '',
+            featured_image_credit: record.credit || '', featured_image_alt: record.alt_text || '', dirty:true,
+          } : {}),
         }));
       }
 
@@ -1312,6 +1316,7 @@ export default function App() {
         upload_progress: 0,
         upload_error: formatUserFacingError(err, 'Image upload failed.'),
       }));
+      if (uploaded.length) return uploaded; // retain and insert successful files in their original order
       throw err;
     }
   };

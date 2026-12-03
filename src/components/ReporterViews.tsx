@@ -7,6 +7,7 @@ import {
   Eye,
   Heading2,
   Italic,
+  ImagePlus,
   List,
   Plus,
   Quote,
@@ -43,6 +44,7 @@ import {
 } from '../utils/formatting';
 import { EmptyStateIllustration } from './BrandMark';
 import { MediaDrawer } from './MediaDrawer';
+import { decorateEditorMedia, findPhotoBlock, insertMediaBatch, isPhoto, mediaId, MEDIA_BLOCK, readPhotoText, removeMediaBlock, serializeEditorBody, writePhotoText } from '../utils/editorMedia';
 
 // ---------------------------------------------------------------------------
 // P11: My Articles View (Reporter / Admin own stories)
@@ -305,6 +307,12 @@ export function ArticleEditorView({
   const editorRef = useRef<HTMLDivElement | null>(null);
   const savedRangeRef = useRef<Range | null>(null);
   const selectedBlockRef = useRef<HTMLElement | null>(null);
+  const activeEditorKey = useRef<string | null>(draftKey);
+  const uploadBusyRef = useRef(false);
+  const assetsRef = useRef(draft.mediaAssets);
+  assetsRef.current = draft.mediaAssets;
+  activeEditorKey.current = draftKey;
+  useEffect(()=>{activeEditorKey.current=draftKey;return()=>{activeEditorKey.current=null;};},[draftKey]);
 
   const [keywordInput, setKeywordInput] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
@@ -317,39 +325,48 @@ export function ArticleEditorView({
     [categories]
   );
 
-  // Hydrate contentEditable HTML whenever switching articles or after loading article mediaAssets
-  useEffect(() => {
-    if (!editorRef.current) return;
-    const hydrated = hydrateMediaUrlsForDisplay(
-      draft.body || '<p></p>',
-      draft.mediaAssets,
-      'editor'
-    );
-    if (editorRef.current.innerHTML !== hydrated) {
-      editorRef.current.innerHTML = hydrated || '<p></p>';
-    }
-    setValidationErrors([]);
-    selectedBlockRef.current = null;
-  }, [draftKey, draft.articleId, draft.mediaAssets.length]);
-
   const wordTotal = useMemo(() => countWords(draft.body), [draft.body]);
-
-  const isLocked =
-    currentUser.role !== 'admin' &&
-    (draft.status === 'pending_review' || draft.status === 'published');
+  const isLocked = currentUser.role !== 'admin' && (draft.status === 'pending_review' || draft.status === 'published');
+  // Rebuild the DOM only when changing drafts. Adding assets must not destroy the saved caret.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.innerHTML = hydrateMediaUrlsForDisplay(draft.body || '<p></p>', draft.mediaAssets, 'editor');
+    // Older articles may only have a cover caption in the article fields.
+    const cover = draft.mediaAssets.find(a=>a.id===draft.featured_media_id || (!!a.data_url && a.data_url===draft.featured_image_url));
+    const coverBlock = findPhotoBlock(editor,cover?.id);
+    if(coverBlock && !coverBlock.querySelector('figcaption') && (draft.featured_image_caption || draft.featured_image_credit))
+      writePhotoText(coverBlock,draft.featured_image_caption,draft.featured_image_credit);
+    decorateEditorMedia(editor, draft.mediaAssets, isLocked);
+    savedRangeRef.current = null;
+    selectedBlockRef.current = null;
+    setValidationErrors([]);
+  }, [draftKey, draft.articleId, isLocked]);
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    // Only resolve image URLs in place when asynchronously restored media arrives.
+    const lookup = new Map(draft.mediaAssets.map(a => [a.id,a]));
+    editor.querySelectorAll<HTMLImageElement>('img[data-media-id]').forEach(img=>{
+      const asset=lookup.get(img.getAttribute('data-media-id') || '');
+      if(asset?.data_url && (img.getAttribute('src') || '').startsWith('rwmedia://')) img.src=asset.data_url;
+    });
+  }, [draft.mediaAssets]);
 
   const captureCursor = () => {
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || !editorRef.current) return;
     const range = sel.getRangeAt(0);
-    if (editorRef.current.contains(range.commonAncestorContainer)) {
+    const node = range.commonAncestorContainer;
+    const element = node.nodeType === Node.ELEMENT_NODE ? node as Element : node.parentElement;
+    if (editorRef.current.contains(node) && !element?.closest('.rw-editor-controls')) {
       savedRangeRef.current = range.cloneRange();
     }
   };
 
   const syncDomToDraft = () => {
     if (!editorRef.current) return;
-    const clean = sanitizeArticleHtml(editorRef.current.innerHTML);
+    const clean = serializeEditorBody(editorRef.current);
     onUpdateDraft(draftKey, (prev) => ({
       ...prev,
       body: clean,
@@ -365,81 +382,90 @@ export function ArticleEditorView({
     captureCursor();
   };
 
-  const handleInsertMediaAtCursor = (asset: MediaAsset, align: MediaAlignment) => {
-    if (isLocked || !editorRef.current) return;
-
-    editorRef.current.focus();
-    const sel = window.getSelection();
-    if (savedRangeRef.current && editorRef.current.contains(savedRangeRef.current.commonAncestorContainer)) {
-      sel?.removeAllRanges();
-      sel?.addRange(savedRangeRef.current);
-    } else {
-      const endRange = document.createRange();
-      endRange.selectNodeContents(editorRef.current);
-      endRange.collapse(false);
-      sel?.removeAllRanges();
-      sel?.addRange(endRange);
-    }
-
-    const blockHtml = buildMediaBlockHtml(asset, align);
-    const tpl = document.createElement('template');
-    tpl.innerHTML = blockHtml;
-    const node = tpl.content.firstElementChild;
-    if (!node) return;
-
-    const activeRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-    if (activeRange && editorRef.current.contains(activeRange.commonAncestorContainer)) {
-      activeRange.deleteContents();
-      const spacer = document.createElement('p');
-      spacer.innerHTML = '<br>';
-      activeRange.insertNode(spacer);
-      activeRange.insertNode(node);
-
-      const afterRange = document.createRange();
-      afterRange.setStart(spacer, 0);
-      afterRange.collapse(true);
-      sel?.removeAllRanges();
-      sel?.addRange(afterRange);
-      savedRangeRef.current = afterRange.cloneRange();
-    } else {
-      editorRef.current.appendChild(node);
-    }
-
-    syncDomToDraft();
+  const setCaret = (range: Range | null) => {
+    if (!range || !editorRef.current) return;
+    editorRef.current.focus({preventScroll:true});
+    const sel=window.getSelection();sel?.removeAllRanges();sel?.addRange(range);
+    savedRangeRef.current=range.cloneRange();
   };
-
+  const insertBatch = (assets: MediaAsset[], align: MediaAlignment, range = savedRangeRef.current) => {
+    const editor=editorRef.current;
+    if (isLocked || !editor || !assets.length) return;
+    const next=insertMediaBatch(editor,range,assets,align);
+    // Decorator skips existing controls, preserving live caption inputs.
+    decorateEditorMedia(editor,[...assetsRef.current,...assets],false);
+    setCaret(next);syncDomToDraft();
+  };
+  const handleInsertMediaAtCursor = (asset: MediaAsset, align: MediaAlignment) => insertBatch([asset],align);
   const clearSelectedBlock = () => {
-    if (selectedBlockRef.current) {
-      selectedBlockRef.current.removeAttribute('data-selected');
-      selectedBlockRef.current = null;
-    }
+    selectedBlockRef.current?.removeAttribute('data-selected');selectedBlockRef.current=null;
   };
-
+  const removeBlock = (block: HTMLElement) => {
+    if (isLocked || !editorRef.current) return;
+    clearSelectedBlock();setCaret(removeMediaBlock(editorRef.current,block));syncDomToDraft();
+  };
   const handleEditorClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    captureCursor();
-    const target = e.target as HTMLElement | null;
-    const block = target?.closest('figure[data-rw-block]') as HTMLElement | null;
+    const target=e.target as HTMLElement;
+    const block=target.closest(MEDIA_BLOCK) as HTMLElement | null;
     clearSelectedBlock();
-    if (block && editorRef.current?.contains(block)) {
-      block.setAttribute('data-selected', 'true');
-      selectedBlockRef.current = block;
-    }
+    if (!block || !editorRef.current?.contains(block) || isLocked) {captureCursor();return;}
+    if(target.closest('.rw-editor-remove')) {removeBlock(block);return;}
+    if(target.closest('.rw-editor-controls')) return;
+    const range=document.createRange();range.selectNode(block);setCaret(range);
+    block.setAttribute('data-selected','true');selectedBlockRef.current=block;
   };
-
-  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (isLocked) return;
-    if (e.key === 'Backspace' || e.key === 'Delete') {
-      if (selectedBlockRef.current && editorRef.current?.contains(selectedBlockRef.current)) {
-        e.preventDefault();
-        selectedBlockRef.current.remove();
-        selectedBlockRef.current = null;
-        syncDomToDraft();
-        captureCursor();
-        return;
-      }
-    } else if (selectedBlockRef.current) {
-      clearSelectedBlock();
+  const handleEditorInput = (e: React.FormEvent<HTMLDivElement>) => {
+    const target=e.target as HTMLElement;
+    if(target instanceof HTMLInputElement && target.dataset.photoField) {
+      const block=target.closest(MEDIA_BLOCK);if(!block)return;
+      const old=readPhotoText(block);
+      const text={...old,[target.dataset.photoField]:target.value};
+      writePhotoText(block,text.caption,text.credit);
+      const id=mediaId(block);
+      // Multiple occurrences of the same attachment share its photo metadata.
+      if (id) editorRef.current!.querySelectorAll<HTMLElement>(MEDIA_BLOCK).forEach(other=>{
+        if (other===block || mediaId(other)!==id) return;
+        writePhotoText(other,text.caption,text.credit);
+        const caption=other.querySelector<HTMLInputElement>('input[data-photo-field="caption"]');
+        const credit=other.querySelector<HTMLInputElement>('input[data-photo-field="credit"]');
+        if(caption)caption.value=text.caption;if(credit)credit.value=text.credit;
+      });
+      const body=serializeEditorBody(editorRef.current!);
+      onUpdateDraft(draftKey,prev=>({ ...prev,body,dirty:true,save_status:prev.save_status==='saved'?'idle':prev.save_status,
+        mediaAssets: id ? prev.mediaAssets.map(a=>a.id===id ? {...a,caption:text.caption,credit:text.credit}:a) : prev.mediaAssets,
+        ...((id && (prev.featured_media_id===id || prev.mediaAssets.some(a=>a.id===id && a.data_url===prev.featured_image_url))) ? {featured_image_caption:text.caption,featured_image_credit:text.credit}: {}) }));
+      return;
     }
+    clearSelectedBlock();syncDomToDraft();
+  };
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if(isLocked || (e.target as HTMLElement).closest('.rw-editor-controls')) return;
+    if(e.key==='Backspace'||e.key==='Delete'){
+      const editor=editorRef.current;const sel=window.getSelection();
+      if(selectedBlockRef.current && editor?.contains(selectedBlockRef.current)){e.preventDefault();removeBlock(selectedBlockRef.current);return;}
+      if(editor && sel?.isCollapsed && sel.rangeCount){
+        const r=sel.getRangeAt(0);let node:Node=r.startContainer;
+        const backwards=e.key==='Backspace';
+        if(node===editor){const adjacent=editor.childNodes[r.startOffset+(backwards?-1:0)];if(adjacent instanceof HTMLElement&&adjacent.matches(MEDIA_BLOCK)){e.preventDefault();removeBlock(adjacent);return;}}
+        else {
+          const atEdge=backwards?r.startOffset===0:r.startOffset===(node.nodeType===Node.TEXT_NODE?node.textContent?.length:node.childNodes.length);
+          if(atEdge){while(node.parentNode && node.parentNode!==editor && !(backwards?node.previousSibling:node.nextSibling))node=node.parentNode;
+            const adjacent=backwards?node.previousSibling:node.nextSibling;
+            if(adjacent instanceof HTMLElement && adjacent.matches(MEDIA_BLOCK)){e.preventDefault();removeBlock(adjacent);return;}}
+        }
+      }
+    } else clearSelectedBlock();
+  };
+  const handleSelectCard = (id: string) => {
+    const asset=assetsRef.current.find(a=>a.id===id);
+    if(!asset || isLocked || draft.save_status==='saving') return;
+    const block=findPhotoBlock(editorRef.current,id);
+    const text=block?readPhotoText(block):(draft.featured_media_id===id || (!!asset.data_url && draft.featured_image_url===asset.data_url))?{caption:draft.featured_image_caption,credit:draft.featured_image_credit}:{caption:asset.caption||'',credit:asset.credit||''};
+    onUpdateDraft(draftKey,prev=>({...prev,selectedMediaId:id,
+      ...(isPhoto(asset)&&asset.data_url?{featured_media_id:id,featured_image_url:asset.data_url,featured_image_caption:text.caption,featured_image_credit:text.credit,featured_image_alt:asset.alt_text||'',dirty:true}: {})}));
+  };
+  const openPhotoDrawer = () => {
+    captureCursor();onUpdateDraft(draftKey,prev=>({...prev,drawerOpen:true,drawerTab:'photos'}));
   };
 
   const insertHtmlFragmentAtCursor = (htmlFragment: string) => {
@@ -463,6 +489,7 @@ export function ArticleEditorView({
     const activeRange = sel && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
     if (!activeRange || !editorRef.current.contains(activeRange.commonAncestorContainer)) {
       editorRef.current.insertAdjacentHTML('beforeend', htmlFragment);
+      decorateEditorMedia(editorRef.current,assetsRef.current,isLocked);
       syncDomToDraft();
       return;
     }
@@ -481,20 +508,25 @@ export function ArticleEditorView({
       sel?.addRange(afterRange);
       savedRangeRef.current = afterRange.cloneRange();
     }
+    decorateEditorMedia(editorRef.current, assetsRef.current, isLocked);
     syncDomToDraft();
   };
 
   const uploadAndInsertFiles = async (files: File[]) => {
-    if (isLocked || files.length === 0) return;
+    if (isLocked || draft.save_status === 'saving' || files.length === 0 || uploadBusyRef.current) return;
     captureCursor();
-    const uploaded = await onUploadMediaFiles(draftKey, files);
-    for (const asset of uploaded) {
-      handleInsertMediaAtCursor(asset, 'center');
-    }
+    const range=savedRangeRef.current?.cloneRange() ?? null;
+    uploadBusyRef.current=true;
+    try {
+      const uploaded=await onUploadMediaFiles(draftKey,files);
+      if(activeEditorKey.current!==draftKey || !editorRef.current) return;
+      insertBatch(uploaded,'center',range);
+    } finally {uploadBusyRef.current=false;}
   };
 
   const handleEditorPaste = async (e: React.ClipboardEvent<HTMLDivElement>) => {
-    if (isLocked) return;
+    if (isLocked || (e.target as HTMLElement).closest('.rw-editor-controls')) return;
+    if(uploadBusyRef.current || draft.upload_state === 'uploading' || draft.save_status === 'saving'){e.preventDefault();return;}
     const clipboard = e.clipboardData;
     if (!clipboard) return;
 
@@ -557,12 +589,13 @@ export function ArticleEditorView({
         }
       }
 
-      insertHtmlFragmentAtCursor(container.innerHTML);
+      if(activeEditorKey.current===draftKey && editorRef.current) insertHtmlFragmentAtCursor(container.innerHTML);
     }
   };
 
   const handleEditorDrop = async (e: React.DragEvent<HTMLDivElement>) => {
-    if (isLocked) return;
+    if (isLocked || (e.target as HTMLElement).closest('.rw-editor-controls')) return;
+    if(uploadBusyRef.current || draft.upload_state === 'uploading' || draft.save_status === 'saving'){e.preventDefault();return;}
     const files = Array.from(e.dataTransfer?.files || []).filter((f) =>
       f.type.startsWith('image/')
     );
@@ -659,6 +692,7 @@ export function ArticleEditorView({
           <button
             type="button"
             onClick={() => onOpenPreview(draftKey)}
+            disabled={draft.upload_state === 'uploading'}
             className="min-h-[42px] px-3.5 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-[#202B33] hover:bg-gray-50 inline-flex items-center gap-1.5"
           >
             <Eye className="w-4 h-4" />
@@ -673,7 +707,7 @@ export function ArticleEditorView({
                   setValidationErrors([]);
                   void onSaveDraft(draftKey);
                 }}
-                disabled={draft.save_status === 'saving'}
+                disabled={draft.save_status === 'saving' || draft.upload_state === 'uploading'}
                 className="min-h-[42px] px-4 rounded-lg border border-[#365CCB] bg-white text-xs font-bold text-[#365CCB] hover:bg-blue-50 inline-flex items-center gap-1.5 disabled:opacity-60"
               >
                 <Save className="w-4 h-4" />
@@ -697,7 +731,7 @@ export function ArticleEditorView({
                 <button
                   type="button"
                   onClick={handleTriggerSubmit}
-                  disabled={draft.save_status === 'saving' || submitting}
+                  disabled={draft.save_status === 'saving' || draft.upload_state === 'uploading' || submitting}
                   className="min-h-[42px] px-4 rounded-lg bg-[#5684FF] text-white text-xs font-bold hover:opacity-95 inline-flex items-center gap-1.5 disabled:opacity-60"
                 >
                   <Send className="w-4 h-4" />
@@ -730,6 +764,7 @@ export function ArticleEditorView({
           <button
             type="button"
             onClick={() => void onSaveDraft(draftKey)}
+            disabled={draft.upload_state === 'uploading'}
             className="min-h-[38px] px-3.5 rounded-lg bg-red-700 text-white text-xs font-bold"
           >
             Retry Save
@@ -864,14 +899,14 @@ export function ArticleEditorView({
               <div className="min-w-0">
                 <p className="text-xs font-bold text-[#202B33]">Cover Image Selected</p>
                 <p className="text-[11px] text-gray-500 truncate">
-                  {draft.featured_image_caption || 'Tap Caption & Credit to add metadata'}
+                  {draft.featured_image_caption || 'Edit caption and credit below the photo'}
                 </p>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => setMediaModalOpen(true)}
+                onClick={() => { const asset=draft.mediaAssets.find(a=>a.id===draft.featured_media_id || a.data_url===draft.featured_image_url);const block=findPhotoBlock(editorRef.current,asset?.id);const field=block?.querySelector<HTMLInputElement>('input[data-photo-field="caption"]');if(field){field.focus();field.scrollIntoView({block:"center",behavior:"smooth"});}else setMediaModalOpen(true); }}
                 className="min-h-[34px] px-3 rounded-lg border border-gray-300 bg-white text-xs font-semibold text-[#202B33] inline-flex items-center gap-1"
               >
                 <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -884,6 +919,7 @@ export function ArticleEditorView({
                     onUpdateDraft(draftKey, (prev) => ({
                       ...prev,
                       featured_image_url: '',
+                      featured_media_id: null,
                       featured_image_caption: '',
                       featured_image_credit: '',
                       featured_image_alt: '',
@@ -903,7 +939,7 @@ export function ArticleEditorView({
         <div className="space-y-2 pt-2 border-t border-gray-100">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label className="text-xs font-bold text-gray-700">
-              Article Body * <span className="font-normal text-gray-400">(Use right tab handle to attach &amp; align photos or YouTube videos)</span>
+              Article Body * <span className="font-normal text-gray-400">(Use the image button to upload or insert media)</span>
             </label>
             <span className="text-[11px] text-gray-500 tabular-nums">{wordTotal} words</span>
           </div>
@@ -931,6 +967,7 @@ export function ArticleEditorView({
               <button type="button" onClick={() => execFormat('formatBlock', 'blockquote')} title="Quote" className="min-w-[36px] min-h-[36px] rounded hover:bg-white flex items-center justify-center">
                 <Quote className="w-4 h-4" />
               </button>
+              <button type="button" onMouseDown={e=>{e.preventDefault();captureCursor();}} onClick={openPhotoDrawer} aria-label="Open photo drawer" title="Add photos" className="min-w-[44px] min-h-[44px] rounded hover:bg-white flex items-center justify-center text-[#365CCB]"><ImagePlus className="w-5 h-5" /></button>
               <span className="w-px h-5 bg-gray-300 mx-1" />
               <button type="button" onClick={() => execFormat('undo')} title="Undo" className="min-w-[36px] min-h-[36px] rounded hover:bg-white flex items-center justify-center">
                 <Undo2 className="w-4 h-4" />
@@ -946,7 +983,7 @@ export function ArticleEditorView({
             data-no-swipe="true"
             contentEditable={!isLocked}
             suppressContentEditableWarning
-            onInput={syncDomToDraft}
+            onInput={handleEditorInput}
             onClick={handleEditorClick}
             onKeyUp={captureCursor}
             onMouseUp={captureCursor}
@@ -1023,10 +1060,11 @@ export function ArticleEditorView({
         assets={draft.mediaAssets}
         selectedMediaId={draft.selectedMediaId}
         coverImageUrl={draft.featured_image_url}
+        coverMediaId={draft.featured_media_id ?? null}
         uploadState={draft.upload_state}
         uploadProgress={draft.upload_progress}
         uploadError={draft.upload_error}
-        locked={isLocked}
+        locked={isLocked || draft.save_status === 'saving'}
         onCaptureCursor={captureCursor}
         onToggleOpen={() =>
           onUpdateDraft(draftKey, (prev) => ({ ...prev, drawerOpen: !prev.drawerOpen }))
@@ -1034,26 +1072,16 @@ export function ArticleEditorView({
         onChangeTab={(tab) =>
           onUpdateDraft(draftKey, (prev) => ({ ...prev, drawerTab: tab }))
         }
-        onSelectCard={(mediaId) =>
-          onUpdateDraft(draftKey, (prev) => ({ ...prev, selectedMediaId: mediaId }))
-        }
-        onUploadFiles={async (files) => {
-          await onUploadMediaFiles(draftKey, files);
-        }}
+        onSelectCard={handleSelectCard}
+        onUploadFiles={async files => { try {await uploadAndInsertFiles(Array.from(files));} catch {/* upload error is displayed */} }}
         onAddYouTubeUrl={(url) => onAddYouTubeVideo(draftKey, url)}
         onInsertMedia={handleInsertMediaAtCursor}
-        onSetCoverPhoto={(asset) =>
-          onUpdateDraft(draftKey, (prev) => ({
-            ...prev,
-            featured_image_url: asset.data_url || '',
-            featured_media_id: asset.id,
-            featured_image_caption: (prev.featured_image_caption || asset.caption || '').slice(0, 240),
-            featured_image_credit: (prev.featured_image_credit || asset.credit || '').slice(0, 120),
-            featured_image_alt: (prev.featured_image_alt || asset.alt_text || '').slice(0, 240),
-            dirty: true,
-          }))
-        }
-        onDeleteAttachment={(asset) => onDeleteMediaAsset(draftKey, asset)}
+        onDeleteAttachment={async asset => {
+          await onDeleteMediaAsset(draftKey,asset);
+          if(activeEditorKey.current!==draftKey || !editorRef.current)return;
+          editorRef.current.querySelectorAll<HTMLElement>(MEDIA_BLOCK).forEach(block=>{if(mediaId(block)===asset.id)block.remove();});
+          clearSelectedBlock();syncDomToDraft();
+        }}
       />
 
       {/* Cover Caption/Credit Modal */}
