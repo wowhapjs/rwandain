@@ -71,13 +71,16 @@ service cloud.firestore {
     function feedPath() {
       return /databases/$(database)/documents/public_feed/home;
     }
+    function isFeedInvalidated(after, previousGeneration) {
+      return after.valid == false
+        && after.payload == ''
+        && after.updated_at == request.time
+        && after.generation != previousGeneration;
+    }
     function feedDirtyInSameWrite() {
-      return !exists(feedPath()) || (
-        getAfter(feedPath()).data.valid == false
-        && getAfter(feedPath()).data.payload == ''
-        && getAfter(feedPath()).data.updated_at == request.time
-        && getAfter(feedPath()).data.generation != get(feedPath()).data.generation
-      );
+      let path = feedPath();
+      return !exists(path) || isFeedInvalidated(
+        getAfter(path).data, get(path).data.generation);
     }
     function validFeedDocument(data) {
       return data.keys().hasAll(['schema_version', 'valid', 'generation', 'updated_at', 'payload'])
@@ -433,6 +436,50 @@ service cloud.firestore {
         ]);
     }
 
+    // Content saves cannot modify identity, authorship or lifecycle metadata.
+    // Keep the strict field allowlist and check the mutable payload, but avoid
+    // re-validating unchanged optional lifecycle values on every live edit.
+    function isValidArticleContentSaveShape(data, old, articleId) {
+      let keys = data.keys();
+      let words = data.keywords;
+      return keys.hasAll([
+          'id', 'author_id', 'category_id', 'slug', 'headline', 'body',
+          'author_name_snapshot', 'status', 'priority', 'content_version',
+          'row_version', 'keywords', 'created_at', 'updated_at'
+        ])
+        && keys.hasOnly([
+          'id', 'author_id', 'category_id', 'slug', 'headline', 'subtitle', 'body',
+          'author_name_snapshot', 'status', 'priority', 'headline_promoted_at',
+          'content_version', 'row_version', 'last_reviewed_version', 'revision_note',
+          'featured_image_url', 'featured_image_caption', 'featured_image_credit',
+          'featured_image_alt', 'keywords', 'created_at', 'updated_at',
+          'submitted_at', 'published_at', 'is_deleted', 'deleted_at',
+          'deleted_by', 'trash_expires_at'
+        ])
+        && data.id == articleId
+        && isValidId(data.author_id)
+        && data.created_at is timestamp
+        && data.author_name_snapshot is string
+        && data.author_name_snapshot.size() >= 1 && data.author_name_snapshot.size() <= 240
+        && isValidPriority(data.priority)
+        && data.get('is_deleted', false) is bool
+        && isValidCategoryId(data.category_id)
+        && data.slug is string && data.slug.size() >= 3 && data.slug.size() <= 160 && data.slug.matches('^[a-z0-9\\-]+$')
+        && data.headline is string && data.headline.size() <= 600
+        && isNullableArticleString(data.get('subtitle', null), 1200)
+        && data.body is string && data.body.size() <= 400000
+        && isNullableArticleString(data.get('featured_image_url', null), 400000)
+        && isNullableArticleString(data.get('featured_image_caption', null), 720)
+        && isNullableArticleString(data.get('featured_image_credit', null), 360)
+        && isNullableArticleString(data.get('featured_image_alt', null), 720)
+        && words is list && words.size() <= 20
+        && (words.size() == 0 || (words[0] is string && words[0].size() <= 120))
+        && old.content_version is int && data.content_version is int && data.content_version >= 1
+        && data.row_version is int && data.row_version >= 1
+        && (!('row_version' in old) || !(old.row_version is int) || data.row_version == old.row_version + 1)
+        && data.updated_at == request.time;
+    }
+
     function isValidArticleContentSave(data, old, articleId, role) {
       return (role == 'admin' || (role == 'reporter'
           && old.author_id == request.auth.uid
@@ -444,7 +491,7 @@ service cloud.firestore {
         && data.status == old.status
         && data.content_version == old.content_version + 1
         && isArticleContentAffectedOnly(data, old)
-        && isValidArticleUpdateHeader(data, old, articleId);
+        && isValidArticleContentSaveShape(data, old, articleId);
     }
 
     function isValidArticleSnapshotSync(data, old, articleId) {

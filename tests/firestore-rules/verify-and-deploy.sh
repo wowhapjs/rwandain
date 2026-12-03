@@ -5,7 +5,7 @@ ROOT="$PWD"
 PROJECT="gen-lang-client-0751771007"
 DB="ai-studio-7b4e4fc7-4047-4230-b551-ac54da059394"
 BASE_HASH="feacabfad638ad4c3753baa4e2c8c5f262f875c6"
-NEW_HASH="7fae02828ed711b8ad289de8d8207bce8f597bfe"
+NEW_HASH="6ffd4916df7c972450cd883d73d8837b12610c49"
 MODE="${1:---test-only}"
 [[ "$MODE" == --test-only || "$MODE" == --deploy ]] || { echo 'Usage: bash verify-and-deploy.sh [--test-only|--deploy]'; exit 2; }
 for x in git node npm java firebase; do command -v "$x" >/dev/null || { echo "Missing $x"; exit 1; }; done
