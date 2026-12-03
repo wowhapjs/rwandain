@@ -366,7 +366,48 @@ service cloud.firestore {
         );
     }
 
-    function isValidArticleUpdate(data, old, articleId) {
+    // Draft submission has its own path. Do not evaluate unrelated admin workflow
+    // branches before Action 2; this also keeps large article validation bounded.
+    function isValidArticleUpdateHeader(data, old, articleId) {
+      return isValidArticleShape(data, articleId)
+      && (!('id' in old) || data.id == old.id)
+      && ('author_id' in old) && data.author_id == old.author_id
+      && ('created_at' in old) && data.created_at == old.created_at
+      && (!('row_version' in old) || !(old.row_version is int) || data.row_version == old.row_version + 1)
+      && ('content_version' in old) && old.content_version is int
+      && ('status' in old) && old.status is string && old.status.size() <= 32;
+    }
+
+    function isArticleContentAffectedOnly(data, old) {
+      return data.diff(old).affectedKeys().hasOnly([
+        'category_id', 'slug', 'headline', 'subtitle', 'body',
+        'featured_image_url', 'featured_image_caption', 'featured_image_credit',
+        'featured_image_alt', 'keywords', 'content_version', 'row_version', 'updated_at'
+      ]);
+    }
+
+    function isValidArticleSubmitDiff(data, old) {
+      return isStaffWriter()
+      && (!('is_deleted' in old) || old.is_deleted != true)
+      && (old.author_id == request.auth.uid || isAdmin())
+      && old.status in ['draft', 'revision_required', 'unpublished']
+      && data.status == 'pending_review'
+      && data.priority == 'normal'
+      && data.content_version >= old.content_version
+      && data.content_version <= old.content_version + 1
+      && data.headline.size() >= 3
+      && data.body.size() >= 10
+      && ('submitted_at' in data) && data.submitted_at == request.time
+      && (!('published_at' in data) || data.published_at == null)
+      && data.diff(old).affectedKeys().hasOnly([
+        'category_id', 'slug', 'headline', 'subtitle', 'body',
+        'featured_image_url', 'featured_image_caption', 'featured_image_credit',
+        'featured_image_alt', 'keywords', 'status', 'priority', 'content_version',
+        'row_version', 'submitted_at', 'updated_at'
+      ]);
+    }
+
+    function isValidNonSubmitArticleUpdate(data, old, articleId) {
       return (
         // Action 8: Admin Move to Trash (evaluated first so legacy/untouched fields cannot cause CEL errors)
         (isAdmin() && isValidAdminTrashUpdate(data, old, articleId))
@@ -374,15 +415,9 @@ service cloud.firestore {
         || (isAdmin() && isValidAdminRestoreUpdate(data, old, articleId))
         // Actions 4-7: Admin Workflow Transitions (Priority, Approve & Publish, Request Revision, Unpublish)
         || (isAdmin() && isValidAdminWorkflowUpdate(data, old, articleId))
-        // Actions 1-3 & 10: Full-Shape Content Edits, Submissions & Author Snapshot Sync
+        // Actions 1, 3 & 10: Full-Shape Content Edits & Author Snapshot Sync
         || (
-          isValidArticleShape(data, articleId)
-          && (!('id' in old) || data.id == old.id)
-          && ('author_id' in old) && data.author_id == old.author_id
-          && ('created_at' in old) && data.created_at == old.created_at
-          && (!('row_version' in old) || !(old.row_version is int) || data.row_version == old.row_version + 1)
-          && ('content_version' in old) && old.content_version is int
-          && ('status' in old) && old.status is string && old.status.size() <= 32
+          isValidArticleUpdateHeader(data, old, articleId)
           && (
             // Action 1: Owner (Reporter or Admin) saves Draft, Revision Required, or Unpublished edits
             (
@@ -394,32 +429,7 @@ service cloud.firestore {
               && data.priority == 'normal'
               && data.content_version == old.content_version + 1
               && (!('published_at' in data) || data.published_at == null)
-              && data.diff(old).affectedKeys().hasOnly([
-                'category_id', 'slug', 'headline', 'subtitle', 'body',
-                'featured_image_url', 'featured_image_caption', 'featured_image_credit',
-                'featured_image_alt', 'keywords', 'content_version', 'row_version', 'updated_at'
-              ])
-            )
-            // Action 2: Owner (or Admin) submits or resubmits Draft/Revision Required/Unpublished for review
-            || (
-              isStaffWriter()
-              && (!('is_deleted' in old) || old.is_deleted != true)
-              && (old.author_id == request.auth.uid || isAdmin())
-              && old.status in ['draft', 'revision_required', 'unpublished']
-              && data.status == 'pending_review'
-              && data.priority == 'normal'
-              && data.content_version >= old.content_version
-              && data.content_version <= old.content_version + 1
-              && data.headline.size() >= 3
-              && data.body.size() >= 10
-              && ('submitted_at' in data) && data.submitted_at == request.time
-              && (!('published_at' in data) || data.published_at == null)
-              && data.diff(old).affectedKeys().hasOnly([
-                'category_id', 'slug', 'headline', 'subtitle', 'body',
-                'featured_image_url', 'featured_image_caption', 'featured_image_credit',
-                'featured_image_alt', 'keywords', 'status', 'priority', 'content_version',
-                'row_version', 'submitted_at', 'updated_at'
-              ])
+              && isArticleContentAffectedOnly(data, old)
             )
             // Action 3: Admin directly edits any active article (Draft, Pending Review, Revision Required, Unpublished, or Published)
             || (
@@ -428,11 +438,7 @@ service cloud.firestore {
               && old.status in ['draft', 'pending_review', 'revision_required', 'unpublished', 'published']
               && data.status == old.status
               && data.content_version == old.content_version + 1
-              && data.diff(old).affectedKeys().hasOnly([
-                'category_id', 'slug', 'headline', 'subtitle', 'body',
-                'featured_image_url', 'featured_image_caption', 'featured_image_credit',
-                'featured_image_alt', 'keywords', 'content_version', 'row_version', 'updated_at'
-              ])
+              && isArticleContentAffectedOnly(data, old)
             )
             // Action 10: Author Display Name Snapshot Sync (when author renames profile)
             || (
@@ -448,6 +454,14 @@ service cloud.firestore {
           )
         )
       );
+    }
+
+    function isValidArticleUpdate(data, old, articleId) {
+      return (old.get('status', '') in ['draft', 'revision_required', 'unpublished']
+          && data.get('status', '') == 'pending_review')
+        ? (isValidArticleUpdateHeader(data, old, articleId)
+          && isValidArticleSubmitDiff(data, old))
+        : isValidNonSubmitArticleUpdate(data, old, articleId);
     }
 
     function isValidMediaAssetCreate(data, mediaId) {
