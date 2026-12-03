@@ -32,6 +32,7 @@ import {
   getCategoryLabel,
   hydrateMediaUrlsForDisplay,
   resolveArticleImageSrc,
+  resolveStandaloneArticleCover,
   resolveAuthorAvatar,
   resolveAuthorName,
   stripHtmlToText,
@@ -1038,7 +1039,10 @@ export function ArticleDetailView({
     () => hydrateMediaUrlsForDisplay(article.body, articleMedia, 'published'),
     [article.body, articleMedia]
   );
-  const featuredImageSrc = resolveArticleImageSrc(article.featured_image_url, articleMedia);
+  const featuredImageSrc = useMemo(
+    () => resolveStandaloneArticleCover(article.featured_image_url, hydratedBody, articleMedia),
+    [article.featured_image_url, hydratedBody, articleMedia]
+  );
 
   // Organize comments into top-level threads and nested replies
   const { topLevelComments, repliesByParentId } = useMemo(() => {

@@ -15,6 +15,7 @@ import {
   getPriorityLabel,
   getStatusLabel,
   hydrateMediaUrlsForDisplay,
+  resolveStandaloneArticleCover,
   resolveAuthorAvatar,
   resolveAuthorName,
 } from '../utils/formatting';
@@ -84,6 +85,10 @@ export function ArticlePreviewReviewView({
   const hydratedBody = useMemo(
     () => hydrateMediaUrlsForDisplay(article.body, mediaAssets, 'published'),
     [article.body, mediaAssets]
+  );
+  const standaloneCoverSrc = useMemo(
+    () => resolveStandaloneArticleCover(article.featured_image_url, hydratedBody, mediaAssets),
+    [article.featured_image_url, hydratedBody, mediaAssets]
   );
 
   const handlePriorityUpdate = async (nextPriority: ArticlePriority) => {
@@ -336,10 +341,10 @@ export function ArticlePreviewReviewView({
           <span>Updated {formatKigaliDate(article.updated_at, true)} CAT</span>
         </div>
 
-        {article.featured_image_url && (
+        {standaloneCoverSrc && (
           <figure className="space-y-1.5">
             <img
-              src={article.featured_image_url}
+              src={standaloneCoverSrc}
               alt={article.featured_image_alt || article.headline}
               referrerPolicy="no-referrer"
               className="w-full max-h-[420px] object-cover rounded-xl bg-gray-100"

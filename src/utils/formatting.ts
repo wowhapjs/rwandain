@@ -387,6 +387,41 @@ export function resolveArticleImageSrc(
     : null;
 }
 
+/**
+ * Show a standalone cover only when the same photo is not already rendered in
+ * the article body. Compare the hydrated image sources, not captions, alt text
+ * or file names: old articles may store Base64, while newer ones use rwmedia IDs.
+ * An unresolved body reference must not suppress an otherwise available cover.
+ */
+export function resolveStandaloneArticleCover(
+  cover: string | null | undefined,
+  hydratedBody: string,
+  mediaAssets: MediaAsset[] = []
+): string | null {
+  const coverSrc = resolveArticleImageSrc(cover, mediaAssets);
+  if (!coverSrc || !hydratedBody || typeof document === 'undefined') return coverSrc;
+
+  // Template content is inert: checking for a duplicate does not load images.
+  const template = document.createElement('template');
+  template.innerHTML = hydratedBody;
+  const comparableUrl = (src: string): string => {
+    // Keep data URLs exact and avoid parsing a large Base64 string as a URL.
+    if (/^data:/i.test(src)) return src;
+    try { return new URL(src, document.baseURI).href; }
+    catch { return src; }
+  };
+  const coverKey = comparableUrl(coverSrc);
+  for (const img of Array.from(template.content.querySelectorAll('img[src]'))) {
+    // A video poster is not an inline photo, even if it uses the same URL.
+    if (img.closest('[data-media-kind="video"], [data-rw-block^="video-"], .rw-video-preview, .rw-video-left, .rw-video-center, .rw-video-right')) continue;
+    const src = img.getAttribute('src');
+    if (!src || getMediaReferenceId(src)) continue;
+    const bodySrc = resolveArticleImageSrc(src);
+    if (bodySrc && comparableUrl(bodySrc) === coverKey) return null;
+  }
+  return coverSrc;
+}
+
 /** Resolve stored media references in the original article layout. */
 export function hydrateMediaUrlsForDisplay(
   rawHtml: string,
