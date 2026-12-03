@@ -1239,7 +1239,7 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
       const existing = mapArticleDoc(snap.id, rawData);
       const isOwner = existing.author_id === actorUid;
       const isAdminEditor = input.author.role === 'admin';
-      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+      const { rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
 
       if (!isOwner && !isAdminEditor) {
         throw new Error('Access denied.');
@@ -1255,14 +1255,8 @@ export async function saveReporterDraft(input: SaveArticleInput): Promise<Articl
       if (existing.is_deleted) {
         throw new Error('Restore article from Trash before editing.');
       }
-      if (
-        input.articleId &&
-        input.expectedRowVersion &&
-        hasValidRowVer &&
-        rawData.row_version !== input.expectedRowVersion
-      ) {
-        throw new Error('CONFLICT: Article has changed. Reload.');
-      }
+      // Explicit last-writer-wins editor policy: retain the local content,
+      // but increment versions from the current transaction snapshot.
 
       wasPublished = existing.status === 'published';
       const candidateSlug =
@@ -1462,7 +1456,7 @@ export async function submitReporterArticle(
       oldStatus = existing.status;
       const isOwner = existing.author_id === actorUid;
       const isAdminEditor = input.author.role === 'admin';
-      const { hasValidRowVer, rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
+      const { rawRowVer, rawContentVer } = getSafeRowAndContentVersions(rawData);
 
       if (!isOwner && !isAdminEditor) {
         throw new Error('Access denied.');
@@ -1477,14 +1471,8 @@ export async function submitReporterArticle(
       ) {
         throw new Error('Only Draft, Revision Required, or Unpublished articles can be submitted.');
       }
-      if (
-        input.expectedRowVersion &&
-        hasValidRowVer &&
-        rawData.row_version !== input.expectedRowVersion &&
-        input.articleId
-      ) {
-        throw new Error('CONFLICT: Article has changed. Reload.');
-      }
+      // Explicit last-writer-wins editor policy: retain the local content,
+      // but increment versions from the current transaction snapshot.
 
       const nextSlug =
         existing.submitted_at && isValidStoredSlug(existing.slug)
