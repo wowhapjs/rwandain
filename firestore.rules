@@ -203,13 +203,28 @@ service cloud.firestore {
         && data.updated_at == request.time;
     }
 
+    // Bind optional field values once; preserve missing/null semantics and all limits.
+    function isNullableArticleString(value, limit) {
+      return value == null || (value is string && value.size() <= limit);
+    }
+    function isNullableArticleTimestamp(value) {
+      return value == null || value is timestamp;
+    }
+    function isNullableArticleVersion(value) {
+      return value == null || (value is int && value >= 0);
+    }
+    function isNullableArticleId(value) {
+      return value == null || isValidId(value);
+    }
+
     function isValidArticleShape(data, articleId) {
-      return data.keys().hasAll([
+      let keys = data.keys();
+      return keys.hasAll([
           'id', 'author_id', 'category_id', 'slug', 'headline', 'body',
           'author_name_snapshot', 'status', 'priority', 'content_version',
           'row_version', 'keywords', 'created_at', 'updated_at'
         ])
-        && data.keys().hasOnly([
+        && keys.hasOnly([
           'id', 'author_id', 'category_id', 'slug', 'headline', 'subtitle', 'body',
           'author_name_snapshot', 'status', 'priority', 'headline_promoted_at',
           'content_version', 'row_version', 'last_reviewed_version', 'revision_note',
@@ -223,30 +238,30 @@ service cloud.firestore {
         && isValidCategoryId(data.category_id)
         && data.slug is string && data.slug.size() >= 3 && data.slug.size() <= 160 && data.slug.matches('^[a-z0-9\\-]+$')
         && data.headline is string && data.headline.size() <= 600
-        && (!('subtitle' in data) || data.subtitle == null || (data.subtitle is string && data.subtitle.size() <= 1200))
+        && isNullableArticleString(data.get('subtitle', null), 1200)
         && data.body is string && data.body.size() <= 400000
         && data.author_name_snapshot is string && data.author_name_snapshot.size() >= 1 && data.author_name_snapshot.size() <= 240
         && isValidStatus(data.status)
         && isValidPriority(data.priority)
-        && (!('headline_promoted_at' in data) || data.headline_promoted_at == null || data.headline_promoted_at is timestamp)
+        && isNullableArticleTimestamp(data.get('headline_promoted_at', null))
         && data.content_version is int && data.content_version >= 1
         && data.row_version is int && data.row_version >= 1
-        && (!('last_reviewed_version' in data) || data.last_reviewed_version == null || (data.last_reviewed_version is int && data.last_reviewed_version >= 0))
-        && (!('revision_note' in data) || data.revision_note == null || (data.revision_note is string && data.revision_note.size() <= 3000))
-        && (!('featured_image_url' in data) || data.featured_image_url == null || (data.featured_image_url is string && data.featured_image_url.size() <= 400000))
-        && (!('featured_image_caption' in data) || data.featured_image_caption == null || (data.featured_image_caption is string && data.featured_image_caption.size() <= 720))
-        && (!('featured_image_credit' in data) || data.featured_image_credit == null || (data.featured_image_credit is string && data.featured_image_credit.size() <= 360))
-        && (!('featured_image_alt' in data) || data.featured_image_alt == null || (data.featured_image_alt is string && data.featured_image_alt.size() <= 720))
+        && isNullableArticleVersion(data.get('last_reviewed_version', null))
+        && isNullableArticleString(data.get('revision_note', null), 3000)
+        && isNullableArticleString(data.get('featured_image_url', null), 400000)
+        && isNullableArticleString(data.get('featured_image_caption', null), 720)
+        && isNullableArticleString(data.get('featured_image_credit', null), 360)
+        && isNullableArticleString(data.get('featured_image_alt', null), 720)
         && data.keywords is list && data.keywords.size() <= 20
         && (data.keywords.size() == 0 || (data.keywords[0] is string && data.keywords[0].size() <= 120))
         && data.created_at is timestamp
         && data.updated_at == request.time
-        && (!('submitted_at' in data) || data.submitted_at == null || data.submitted_at is timestamp)
-        && (!('published_at' in data) || data.published_at == null || data.published_at is timestamp)
-        && (!('is_deleted' in data) || data.is_deleted is bool)
-        && (!('deleted_at' in data) || data.deleted_at == null || data.deleted_at is timestamp)
-        && (!('deleted_by' in data) || data.deleted_by == null || isValidId(data.deleted_by))
-        && (!('trash_expires_at' in data) || data.trash_expires_at == null || data.trash_expires_at is timestamp);
+        && isNullableArticleTimestamp(data.get('submitted_at', null))
+        && isNullableArticleTimestamp(data.get('published_at', null))
+        && data.get('is_deleted', false) is bool
+        && isNullableArticleTimestamp(data.get('deleted_at', null))
+        && isNullableArticleId(data.get('deleted_by', null))
+        && isNullableArticleTimestamp(data.get('trash_expires_at', null));
     }
 
     function isValidAdminTrashUpdate(data, old, articleId) {
@@ -386,104 +401,85 @@ service cloud.firestore {
       ]);
     }
 
-    function isValidArticleSubmitDiff(data, old) {
-      return isStaffWriter()
-      && (!('is_deleted' in old) || old.is_deleted != true)
-      && (old.author_id == request.auth.uid || isAdmin())
-      && old.status in ['draft', 'revision_required', 'unpublished']
-      && data.status == 'pending_review'
-      && data.priority == 'normal'
-      && data.content_version >= old.content_version
-      && data.content_version <= old.content_version + 1
-      && data.headline.size() >= 3
-      && data.body.size() >= 10
-      && ('submitted_at' in data) && data.submitted_at == request.time
-      && (!('published_at' in data) || data.published_at == null)
-      && data.diff(old).affectedKeys().hasOnly([
-        'category_id', 'slug', 'headline', 'subtitle', 'body',
-        'featured_image_url', 'featured_image_caption', 'featured_image_credit',
-        'featured_image_alt', 'keywords', 'status', 'priority', 'content_version',
-        'row_version', 'submitted_at', 'updated_at'
-      ]);
-    }
-
-    function isValidNonSubmitArticleUpdate(data, old, articleId) {
-      return (
-        // Action 8: Admin Move to Trash (evaluated first so legacy/untouched fields cannot cause CEL errors)
-        (isAdmin() && isValidAdminTrashUpdate(data, old, articleId))
-        // Action 9: Admin Restore from Trash
-        || (isAdmin() && isValidAdminRestoreUpdate(data, old, articleId))
-        // Actions 4-7: Admin Workflow Transitions (Priority, Approve & Publish, Request Revision, Unpublish)
-        || (isAdmin() && isValidAdminWorkflowUpdate(data, old, articleId))
-        // Actions 1, 3 & 10: Full-Shape Content Edits & Author Snapshot Sync
-        || (
-          isValidArticleUpdateHeader(data, old, articleId)
-          && (
-            // Action 1: Owner (Reporter or Admin) saves Draft, Revision Required, or Unpublished edits
-            (
-              isStaffWriter()
-              && (!('is_deleted' in old) || old.is_deleted != true)
-              && old.author_id == request.auth.uid
-              && old.status in ['draft', 'revision_required', 'unpublished']
-              && data.status == old.status
-              && data.priority == 'normal'
-              && data.content_version == old.content_version + 1
-              && (!('published_at' in data) || data.published_at == null)
-              && isArticleContentAffectedOnly(data, old)
-            )
-            // Action 3: Admin directly edits any active article (Draft, Pending Review, Revision Required, Unpublished, or Published)
-            || (
-              isAdmin()
-              && (!('is_deleted' in old) || old.is_deleted != true)
-              && old.status in ['draft', 'pending_review', 'revision_required', 'unpublished', 'published']
-              && data.status == old.status
-              && data.content_version == old.content_version + 1
-              && isArticleContentAffectedOnly(data, old)
-            )
-            // Action 10: Author Display Name Snapshot Sync (when author renames profile)
-            || (
-              (isBootstrapAdmin() || isActiveUser())
-              && old.author_id == request.auth.uid
-              && ('priority' in old) && data.status == old.status
-              && data.priority == old.priority
-              && data.content_version == old.content_version
-              && data.diff(old).affectedKeys().hasOnly([
-                'author_name_snapshot', 'row_version', 'updated_at'
-              ])
-            )
-          )
-        )
+    // The outer articles/update rule already requires a verified, non-anonymous
+    // session. Resolve actor role once rather than re-evaluating admin/staff paths.
+    function articleActorRole() {
+      return isBootstrapAdmin() ? 'admin' : (
+        userDocExists() ? activeArticleRole(userDoc()) : 'none'
       );
     }
+    function activeArticleRole(profile) {
+      return profile.get('is_active', false) == true ? profile.get('role', 'none') : 'none';
+    }
 
-    // Actions 1 and 3: validate a content save directly, without evaluating
-    // unrelated trash, restore and workflow branches before the content checks.
-    function isValidArticleContentSave(data, old, articleId) {
-      return isValidArticleUpdateHeader(data, old, articleId)
-        && (!('is_deleted' in old) || old.is_deleted != true)
+    function isValidArticleSubmitDiff(data, old, role) {
+      return role in ['admin', 'reporter']
+        && (role == 'admin' || old.author_id == request.auth.uid)
+        && old.get('is_deleted', false) != true
+        && old.status in ['draft', 'revision_required', 'unpublished']
+        && data.status == 'pending_review'
+        && data.priority == 'normal'
+        && data.content_version >= old.content_version
+        && data.content_version <= old.content_version + 1
+        && data.headline.size() >= 3
+        && data.body.size() >= 10
+        && data.get('submitted_at', null) == request.time
+        && data.get('published_at', null) == null
+        && data.diff(old).affectedKeys().hasOnly([
+          'category_id', 'slug', 'headline', 'subtitle', 'body',
+          'featured_image_url', 'featured_image_caption', 'featured_image_credit',
+          'featured_image_alt', 'keywords', 'status', 'priority', 'content_version',
+          'row_version', 'submitted_at', 'updated_at'
+        ]);
+    }
+
+    function isValidArticleContentSave(data, old, articleId, role) {
+      return (role == 'admin' || (role == 'reporter'
+          && old.author_id == request.auth.uid
+          && old.status in ['draft', 'revision_required', 'unpublished']
+          && data.priority == 'normal'
+          && data.get('published_at', null) == null))
+        && old.get('is_deleted', false) != true
         && old.status in ['draft', 'pending_review', 'revision_required', 'unpublished', 'published']
         && data.status == old.status
         && data.content_version == old.content_version + 1
         && isArticleContentAffectedOnly(data, old)
-        && (
-          (old.author_id == request.auth.uid
-            && old.status in ['draft', 'revision_required', 'unpublished']
-            && data.priority == 'normal'
-            && (!('published_at' in data) || data.published_at == null)
-            && isStaffWriter())
-          || isAdmin()
-        );
+        && isValidArticleUpdateHeader(data, old, articleId);
     }
 
+    function isValidArticleSnapshotSync(data, old, articleId) {
+      return old.author_id == request.auth.uid
+        && ('priority' in old) && data.status == old.status
+        && data.priority == old.priority
+        && data.content_version == old.content_version
+        && data.diff(old).affectedKeys().hasOnly([
+          'author_name_snapshot', 'row_version', 'updated_at'
+        ])
+        && (isBootstrapAdmin() || isActiveUser())
+        && isValidArticleUpdateHeader(data, old, articleId);
+    }
+
+    // Dispatch mutually exclusive operations before expensive shape validation.
+    // Trash/restore keep their legacy-tolerant validators, as do workflow actions.
     function isValidArticleUpdate(data, old, articleId) {
-      return (old.get('status', '') in ['draft', 'revision_required', 'unpublished']
-          && data.get('status', '') == 'pending_review')
-        ? (isValidArticleUpdateHeader(data, old, articleId)
-          && isValidArticleSubmitDiff(data, old))
-        : ((data.get('status', '') == old.get('status', '')
-            && data.get('content_version', 0) != old.get('content_version', 0))
-          ? isValidArticleContentSave(data, old, articleId)
-          : isValidNonSubmitArticleUpdate(data, old, articleId));
+      let role = articleActorRole();
+      let oldStatus = old.get('status', '');
+      let nextStatus = data.get('status', '');
+      let oldDeleted = old.get('is_deleted', false);
+      let nextDeleted = data.get('is_deleted', false);
+      return oldDeleted != true && nextDeleted == true
+        ? (role == 'admin' && isValidAdminTrashUpdate(data, old, articleId))
+        : (oldDeleted == true && nextDeleted == false
+          ? (role == 'admin' && isValidAdminRestoreUpdate(data, old, articleId))
+          : (oldStatus in ['draft', 'revision_required', 'unpublished'] && nextStatus == 'pending_review'
+            ? (isValidArticleSubmitDiff(data, old, role) && isValidArticleUpdateHeader(data, old, articleId))
+            : (oldStatus == nextStatus && data.get('content_version', 0) != old.get('content_version', 0)
+              ? isValidArticleContentSave(data, old, articleId, role)
+              : ((oldStatus == nextStatus && data.get('content_version', 0) == old.get('content_version', 0)
+                  && data.diff(old).affectedKeys().hasOnly(['author_name_snapshot', 'row_version', 'updated_at']))
+                ? (isValidArticleSnapshotSync(data, old, articleId)
+                  || (role == 'admin' && isValidAdminWorkflowUpdate(data, old, articleId)))
+                : (role == 'admin' && isValidAdminWorkflowUpdate(data, old, articleId))))));
     }
 
     function isValidMediaAssetCreate(data, mediaId) {
@@ -780,10 +776,10 @@ service cloud.firestore {
 
       allow update: if isValidId(articleId)
         && isSignedIn()
-        && (isValidArticleUpdate(incoming(), existing(), articleId)
-          || (isAdmin() && existing().status == 'published'
+        && ((existing().status == 'published'
             && !('is_deleted' in existing()) && incoming().is_deleted == false
-            && incoming().diff(existing()).affectedKeys().hasOnly(['is_deleted'])))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['is_deleted']) && isAdmin())
+          || isValidArticleUpdate(incoming(), existing(), articleId))
         && ((existing().status != 'published' && incoming().status != 'published')
           // The live public author directory is the authoritative display name.
           // The profile write above already invalidates it before snapshot backfill.
